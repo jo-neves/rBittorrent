@@ -41,7 +41,7 @@ impl Player {
             let handle = mpv::mpv_create();
             ensure!(!handle.is_null(), "mpv_create failed");
             let mut player = Self { handle, render: ptr::null_mut() };
-            for (key, value) in [("vo", "libmpv"), ("ao", "null"), ("hwdec", "no"), ("keep-open", "yes"), ("config", "no")] {
+            for (key, value) in [("vo", "libmpv"), ("ao", "null"), ("hwdec", "no"), ("keep-open", "yes"), ("config", "no"), ("pause", "yes")] {
                 let (key, value) = (CString::new(key)?, CString::new(value)?);
                 check(mpv::mpv_set_option_string(handle, key.as_ptr(), value.as_ptr()))?;
             }
@@ -219,7 +219,7 @@ async fn expect_colour(view: &WindowHandleView, name: &str, wanted: [u8; 3], out
 
 struct WindowHandleView(AnyWindowHandle, Entity<VideoView>);
 
-async fn run(frames: Receiver<Vec<u8>>, commands: Sender<Vec<String>>, out: PathBuf, cx: &mut AsyncApp) -> Result<()> {
+async fn run(frames: Receiver<Vec<u8>>, commands: Sender<Vec<String>>, decoder: thread::JoinHandle<Result<()>>, out: PathBuf, cx: &mut AsyncApp) -> Result<()> {
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(1280.), px(780.))))),
         ..Default::default()
@@ -243,6 +243,8 @@ async fn run(frames: Receiver<Vec<u8>>, commands: Sender<Vec<String>>, out: Path
         }
     });
     expect_colour(&view, "1-start-red", RED, &out, cx).await?;
+    // Starts paused so a slow window cannot miss the first colour.
+    commands.send(["set", "pause", "no"].map(String::from).to_vec())?;
     commands.send(["seek", "7", "absolute+exact"].map(String::from).to_vec())?;
     expect_colour(&view, "2-after-seek-blue", BLUE, &out, cx).await?;
     let shown = view.1.read_with(cx, |view, _| view.shown);
@@ -250,6 +252,14 @@ async fn run(frames: Receiver<Vec<u8>>, commands: Sender<Vec<String>>, out: Path
     println!("{shown} frames shown");
     drop(commands);
     drop(pump);
+    // The decoder must stop by itself. Checked here because GPUI ends the process on quit on macOS.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !decoder.is_finished() {
+        ensure!(Instant::now() < deadline, "the decoder did not stop");
+        cx.background_executor().timer(Duration::from_millis(20)).await;
+    }
+    decoder.join().map_err(|_| anyhow!("decoder panicked"))??;
+    println!("PASS video: libmpv frames shown in a gpui-kit window, seek works");
     Ok(())
 }
 
@@ -268,7 +278,7 @@ fn main() -> Result<()> {
     application().with_assets(assets::Assets).run(move |cx| {
         init(cx);
         cx.spawn(async move |cx| {
-            let result = run(frame_rx, command_tx, out, cx).await;
+            let result = run(frame_rx, command_tx, decoder, out, cx).await;
             let failed = result.is_err();
             if let Err(error) = &result {
                 eprintln!("FAIL video: {error:#}");
@@ -283,7 +293,5 @@ fn main() -> Result<()> {
         .detach();
     });
     result_rx.try_recv().context("the window closed before the checks finished")?;
-    decoder.join().map_err(|_| anyhow!("decoder panicked"))??;
-    println!("PASS video: libmpv frames shown in a gpui-kit window, seek works");
     Ok(())
 }
