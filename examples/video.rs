@@ -247,8 +247,16 @@ async fn run(frames: Receiver<Vec<u8>>, commands: Sender<Vec<String>>, decoder: 
     commands.send(["set", "pause", "no"].map(String::from).to_vec())?;
     commands.send(["seek", "7", "absolute+exact"].map(String::from).to_vec())?;
     expect_colour(&view, "2-after-seek-blue", BLUE, &out, cx).await?;
-    let shown = view.1.read_with(cx, |view, _| view.shown);
-    ensure!(shown > 10, "only {shown} frames were shown, so nothing was playing");
+    let shown_at_seek = view.1.read_with(cx, |view, _| view.shown);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let shown = loop {
+        let shown = view.1.read_with(cx, |view, _| view.shown);
+        if shown >= shown_at_seek + 10 {
+            break shown;
+        }
+        ensure!(Instant::now() < deadline, "playback stalled after the seek at {shown} frames");
+        cx.background_executor().timer(Duration::from_millis(20)).await;
+    };
     println!("{shown} frames shown");
     drop(commands);
     drop(pump);

@@ -22,9 +22,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-24.04, triplet: x64-linux }
-          - { os: macos-15, triplet: arm64-osx }
-          - { os: windows-2025, triplet: x64-windows-static-md }
+          - { os: ubuntu-24.04, triplet: x64-linux-release }
+          - { os: macos-15, triplet: arm64-osx-release }
+          - { os: windows-2025, triplet: x64-windows-static-md-release }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -79,7 +79,7 @@ jobs:
           git clone -q https://github.com/microsoft/vcpkg vcpkg-tool
           git -C vcpkg-tool checkout -q "$VCPKG_COMMIT"
           if [ "$RUNNER_OS" = Windows ]; then ./vcpkg-tool/bootstrap-vcpkg.bat -disableMetrics; else ./vcpkg-tool/bootstrap-vcpkg.sh -disableMetrics; fi
-          ./vcpkg-tool/vcpkg install --triplet ${{ matrix.triplet }}
+          ./vcpkg-tool/vcpkg install --triplet ${{ matrix.triplet }} --host-triplet ${{ matrix.triplet }}
           root="$PWD"; [ "$RUNNER_OS" = Windows ] && root="$(cygpath -m "$PWD")"
           echo "PKG_CONFIG_PATH=$root/vcpkg_installed/${{ matrix.triplet }}/lib/pkgconfig" >> "$GITHUB_ENV"
           echo "PKG_CONFIG_ALL_STATIC=1" >> "$GITHUB_ENV"
