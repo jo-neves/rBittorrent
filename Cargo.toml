@@ -1,0 +1,18 @@
+[package]
+name = "rbittorrent"
+version = "0.0.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+publish = false
+description = "Phase 0 spike. Throwaway: do not build on this branch."
+
+[dependencies]
+anyhow = "1"
+cxx = "1"
+gpui-kit = { version = "1.2", features = ["test-support"] }
+libmpv2-sys = "4"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[build-dependencies]
+cxx-build = "1"
+pkg-config = "0.3"

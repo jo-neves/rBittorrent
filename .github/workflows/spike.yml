@@ -1,0 +1,124 @@
+name: Phase 0 spike
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: spike-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  VCPKG_COMMIT: e9adee4ffe1961b5fcb1376b7c330f996067612b
+  VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/vcpkg-cache
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  spike:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, triplet: x64-linux }
+          - { os: macos-15, triplet: arm64-osx }
+          - { os: windows-2025, triplet: x64-windows-static-md }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends libmpv-dev ffmpeg xvfb mesa-vulkan-drivers \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev libfontconfig-dev libasound2-dev \
+            pkg-config autoconf automake libtool
+
+      - name: Install macOS packages
+        if: runner.os == 'macOS'
+        run: |
+          brew install --quiet mpv ffmpeg pkgconf
+          echo "MPV_LIB_DIR=$(brew --prefix)/lib" >> "$GITHUB_ENV"
+
+      - name: Install Windows packages
+        if: runner.os == 'Windows'
+        run: |
+          choco install -y --no-progress ffmpeg pkgconfiglite
+          curl -fsSL -o mpv.7z https://github.com/zhongfly/mpv-winbuild/releases/download/2026-12-31-26d96d4092/mpv-dev-lgpl-x86_64-20261231-git-26d96d4092.7z
+          echo "701a6a094c39c90fb9d85b6a5c01bf43f2f0b01529b8c5fc6e27ea8ceeaffbe7  mpv.7z" | sha256sum -c
+          7z x -y -ompv mpv.7z > /dev/null
+          ls -R mpv | head -30
+
+      - name: Create the MSVC import library for libmpv
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $bin = (Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64" | Select-Object -Last 1).FullName
+          $names = & "$bin\dumpbin.exe" /exports mpv\libmpv-2.dll | Select-String '\s(mpv_\w+)' | ForEach-Object { $_.Matches[0].Groups[1].Value }
+          if (-not $names) { throw 'libmpv-2.dll exports nothing named mpv_*' }
+          @('LIBRARY libmpv-2.dll', 'EXPORTS') + $names | Set-Content mpv\mpv.def
+          & "$bin\lib.exe" /def:mpv\mpv.def /machine:x64 /out:mpv\mpv.lib
+          "MPV_LIB_DIR=$PWD\mpv" >> $env:GITHUB_ENV
+          "$PWD\mpv" >> $env:GITHUB_PATH
+
+      - uses: actions/cache/restore@v4
+        id: vcpkg
+        with:
+          path: vcpkg-cache
+          key: vcpkg-${{ matrix.triplet }}-${{ hashFiles('vcpkg.json', 'vcpkg-ports/**') }}-${{ env.VCPKG_COMMIT }}
+
+      - name: Build libtorrent
+        run: |
+          mkdir -p vcpkg-cache
+          git clone -q --filter=blob:none https://github.com/microsoft/vcpkg vcpkg-tool
+          git -C vcpkg-tool checkout -q "$VCPKG_COMMIT"
+          if [ "$RUNNER_OS" = Windows ]; then ./vcpkg-tool/bootstrap-vcpkg.bat -disableMetrics; else ./vcpkg-tool/bootstrap-vcpkg.sh -disableMetrics; fi
+          ./vcpkg-tool/vcpkg install --triplet ${{ matrix.triplet }}
+          root="$PWD"; [ "$RUNNER_OS" = Windows ] && root="$(cygpath -m "$PWD")"
+          echo "PKG_CONFIG_PATH=$root/vcpkg_installed/${{ matrix.triplet }}/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_ALL_STATIC=1" >> "$GITHUB_ENV"
+          cat vcpkg_installed/${{ matrix.triplet }}/lib/pkgconfig/libtorrent-rasterbar.pc
+
+      # Saved here, not at job end, so a later failure doesn't throw the build away.
+      - uses: actions/cache/save@v4
+        if: steps.vcpkg.outputs.cache-hit != 'true'
+        with:
+          path: vcpkg-cache
+          key: ${{ steps.vcpkg.outputs.cache-primary-key }}
+
+      - run: rustc -V && cargo build --locked --examples
+
+      - name: Torrent spike
+        run: cargo run --locked --example torrent
+
+      - name: Create the test clip
+        run: >
+          ffmpeg -loglevel error
+          -f lavfi -i color=red:s=1280x720:r=30:d=2
+          -f lavfi -i color=lime:s=1280x720:r=30:d=2
+          -f lavfi -i color=blue:s=1280x720:r=30:d=8
+          -filter_complex "[0][1][2]concat=n=3" -c:v mpeg4 -q:v 3 clip.mp4
+
+      - name: Video spike
+        timeout-minutes: 4
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            xvfb-run -a -s "-screen 0 1280x800x24" cargo run --locked --example video -- clip.mp4 shots
+          else
+            cargo run --locked --example video -- clip.mp4 shots
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shots-${{ runner.os }}
+          path: shots
