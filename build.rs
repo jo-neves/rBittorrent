@@ -9,6 +9,10 @@ fn main() {
     for (key, value) in &lib.defines {
         build.define(key, value.as_deref());
     }
+    // MSVC leaves C++ exceptions off, which hides every libtorrent function that throws.
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        build.flag("/EHsc");
+    }
     build.compile("rbittorrent_shim");
     println!("cargo:rerun-if-changed=src/libtorrent");
 
