@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     ptr,
-    sync::{Arc, mpsc::{Receiver, Sender, SyncSender, TryRecvError, channel, sync_channel}},
+    sync::{Arc, mpsc::{Receiver, Sender, SyncSender, TryRecvError, TrySendError, channel, sync_channel}},
     thread,
     time::{Duration, Instant},
 };
@@ -65,7 +65,7 @@ impl Player {
     }
 
     /// Returns the next BGRA frame, if mpv has a new one.
-    fn next_frame(&self) -> Result<Option<Vec<u8>>> {
+    fn next_frame(&self) -> Result<Option<(Vec<u8>, Duration)>> {
         // SAFETY: the buffer is WIDTH * HEIGHT * 4 bytes, as the size and stride say.
         unsafe {
             if mpv::mpv_render_context_update(self.render) & u64::from(mpv::mpv_render_update_flag_MPV_RENDER_UPDATE_FRAME) == 0 {
@@ -74,17 +74,21 @@ impl Player {
             let mut pixels = vec![0_u8; WIDTH * HEIGHT * 4];
             let mut size = [WIDTH as c_int, HEIGHT as c_int];
             let mut stride = WIDTH * 4;
+            let mut wait_for_display_time: c_int = 0;
             let mut params = [
                 param(mpv::mpv_render_param_type_MPV_RENDER_PARAM_SW_SIZE, size.as_mut_ptr().cast()),
                 param(mpv::mpv_render_param_type_MPV_RENDER_PARAM_SW_FORMAT, c"bgr0".as_ptr().cast_mut().cast()),
                 param(mpv::mpv_render_param_type_MPV_RENDER_PARAM_SW_STRIDE, ptr::from_mut(&mut stride).cast()),
                 param(mpv::mpv_render_param_type_MPV_RENDER_PARAM_SW_POINTER, pixels.as_mut_ptr().cast()),
+                param(mpv::mpv_render_param_type_MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, ptr::from_mut(&mut wait_for_display_time).cast()),
                 param(0, ptr::null_mut()),
             ];
+            let started = Instant::now();
             check(mpv::mpv_render_context_render(self.render, params.as_mut_ptr()))?;
+            let cost = started.elapsed();
             // mpv leaves the fourth byte undefined; GPUI reads it as alpha.
             pixels.chunks_exact_mut(4).for_each(|p| p[3] = 255);
-            Ok(Some(pixels))
+            Ok(Some((pixels, cost)))
         }
     }
 }
@@ -109,24 +113,35 @@ impl Drop for Player {
 fn decode(clip: &str, frames: &SyncSender<Vec<u8>>, commands: &Receiver<Vec<String>>) -> Result<()> {
     let player = Player::open(clip)?;
     let (mut count, mut spent) = (0_u32, Duration::ZERO);
+    let mut pending: Option<Vec<u8>> = None;
     loop {
+        // Dropping the command sender is the stop signal. It is checked while a frame waits too:
+        // a blocking send would hang shutdown, because GPUI stops reading frames once it quits.
         match commands.try_recv() {
             Ok(command) => player.command(&command.iter().map(String::as_str).collect::<Vec<_>>())?,
             Err(TryRecvError::Disconnected) => break,
             Err(TryRecvError::Empty) => {}
         }
-        let started = Instant::now();
-        let Some(pixels) = player.next_frame()? else {
+        if let Some(pixels) = pending.take() {
+            match frames.try_send(pixels) {
+                Ok(()) => {}
+                Err(TrySendError::Disconnected(_)) => break,
+                Err(TrySendError::Full(pixels)) => {
+                    pending = Some(pixels);
+                    thread::sleep(Duration::from_millis(2));
+                    continue;
+                }
+            }
+        }
+        let Some((pixels, cost)) = player.next_frame()? else {
             thread::sleep(Duration::from_millis(2));
             continue;
         };
+        pending = Some(pixels);
         count += 1;
-        spent += started.elapsed();
-        if frames.send(pixels).is_err() {
-            break;
-        }
+        spent += cost;
     }
-    println!("decoder: {count} frames, {:?} average per frame at {WIDTH}x{HEIGHT}", spent / count.max(1));
+    println!("decoder: {count} frames, {:?} average mpv render call at {WIDTH}x{HEIGHT}", spent / count.max(1));
     Ok(())
 }
 

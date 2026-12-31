@@ -6,10 +6,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: spike-${{ github.ref }}
-  cancel-in-progress: true
-
 env:
   CARGO_INCREMENTAL: 0
   CARGO_PROFILE_DEV_DEBUG: 0
@@ -79,7 +75,8 @@ jobs:
       - name: Build libtorrent
         run: |
           mkdir -p vcpkg-cache
-          git clone -q --filter=blob:none https://github.com/microsoft/vcpkg vcpkg-tool
+          # A full clone: a partial one fetches every port over the network again, one by one.
+          git clone -q https://github.com/microsoft/vcpkg vcpkg-tool
           git -C vcpkg-tool checkout -q "$VCPKG_COMMIT"
           if [ "$RUNNER_OS" = Windows ]; then ./vcpkg-tool/bootstrap-vcpkg.bat -disableMetrics; else ./vcpkg-tool/bootstrap-vcpkg.sh -disableMetrics; fi
           ./vcpkg-tool/vcpkg install --triplet ${{ matrix.triplet }}
