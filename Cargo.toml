@@ -1,0 +1,81 @@
+[package]
+name = "rbittorrent"
+# Release builds replace this with the version worked out from the commit history.
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "AGPL-3.0-or-later"
+description = "Desktop BitTorrent client that plays media while it downloads"
+repository = "https://github.com/jo-neves/rBittorrent"
+publish = false
+
+[dependencies]
+cxx = "1"
+gpui-kit = "1.2"
+
+[dev-dependencies]
+gpui-kit = { version = "1.2", features = ["test-support"] }
+
+[build-dependencies]
+cxx-build = "1"
+embed-resource = "3"
+pkg-config = "0.3"
+
+[lints.rust]
+# Only src/libtorrent may opt out.
+unsafe_code = "deny"
+
+[lints.clippy]
+pedantic = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+
+[profile.release]
+opt-level = 3
+codegen-units = 1
+lto = "fat"
+
+[profile.release-gui]
+inherits = "release"
+panic = "unwind"
+strip = true
+
+[package.metadata.packager]
+product-name = "rBittorrent"
+identifier = "io.github.jo-neves.rbittorrent"
+# Without these, Windows shows "github" as the publisher and the .deb has no maintainer.
+publisher = "jo-neves"
+authors = ["jo-neves"]
+# cargo-packager only takes names from its own list. This one maps to "Network" on Linux.
+category = "Entertainment"
+# Shipped as a file. `license-file` would make installers ask people to accept it, and the AGPL
+# doesn't require that to run the app.
+resources = ["LICENSE"]
+icons = ["assets/icon.png", "assets/icon.ico"]
+out-dir = "dist"
+
+[package.metadata.packager.deb]
+# The default is made from the product name: "r-bittorrent".
+package-name = "rbittorrent"
+# The last three are loaded while the app runs, so they don't show up as linked libraries.
+depends = [
+  "libc6 (>= 2.39)",
+  "libfreetype6",
+  "libgcc-s1",
+  "libstdc++6",
+  "libxcb1",
+  "libxkbcommon-x11-0",
+  "libxkbcommon0",
+  "libfontconfig1",
+  "libvulkan1",
+  "libwayland-client0",
+]
+
+[package.metadata.packager.macos]
+# vcpkg builds libtorrent for the macOS version of the CI runner, so older systems can't run it.
+minimum-system-version = "15.0"
+# "-" is an ad-hoc signature. Apple Silicon refuses to open an app without any signature.
+signing-identity = "-"
+
+[package.metadata.packager.nsis]
+# Installs for one user, so Windows doesn't ask for administrator rights.
+installer-mode = "currentUser"

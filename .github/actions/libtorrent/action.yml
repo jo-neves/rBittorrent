@@ -1,0 +1,68 @@
+name: Install native dependencies
+description: Installs system packages and builds libtorrent with vcpkg, or restores it from the cache
+
+inputs:
+  triplet:
+    description: vcpkg triplet to build for
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Install Linux packages
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update -q
+        sudo apt-get install -yq --no-install-recommends \
+          autoconf automake libfontconfig-dev libtool libwayland-dev \
+          libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers pkg-config
+
+    - name: Install macOS packages
+      if: runner.os == 'macOS'
+      shell: bash
+      run: brew install --quiet pkgconf
+
+    - name: Install Windows packages
+      if: runner.os == 'Windows'
+      shell: bash
+      run: choco install -y --no-progress pkgconfiglite
+
+    - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      id: cache
+      with:
+        path: vcpkg_installed
+        key: libtorrent-${{ inputs.triplet }}-${{ hashFiles('vcpkg.json', 'vcpkg-ports/**') }}
+
+    - name: Build libtorrent
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        TRIPLET: ${{ inputs.triplet }}
+      run: |
+        baseline=$(sed -n 's/.*"builtin-baseline": "\(.*\)".*/\1/p' vcpkg.json)
+        # A full clone: a partial one fetches every port over the network again, one by one.
+        git clone -q https://github.com/microsoft/vcpkg "$RUNNER_TEMP/vcpkg"
+        git -C "$RUNNER_TEMP/vcpkg" checkout -q "$baseline"
+        case "$RUNNER_OS" in
+          Windows) "$RUNNER_TEMP/vcpkg/bootstrap-vcpkg.bat" -disableMetrics ;;
+          *) "$RUNNER_TEMP/vcpkg/bootstrap-vcpkg.sh" -disableMetrics ;;
+        esac
+        "$RUNNER_TEMP/vcpkg/vcpkg" install --triplet "$TRIPLET" --host-triplet "$TRIPLET"
+
+    # Saved here, not when the job ends, so a later failure doesn't throw the build away.
+    - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      if: steps.cache.outputs.cache-hit != 'true'
+      with:
+        path: vcpkg_installed
+        key: ${{ steps.cache.outputs.cache-primary-key }}
+
+    - name: Point pkg-config at libtorrent
+      shell: bash
+      env:
+        TRIPLET: ${{ inputs.triplet }}
+      run: |
+        root="$PWD"
+        if [ "$RUNNER_OS" = Windows ]; then root="$(cygpath -m "$PWD")"; fi
+        echo "PKG_CONFIG_PATH=$root/vcpkg_installed/$TRIPLET/lib/pkgconfig" >> "$GITHUB_ENV"
+        echo "PKG_CONFIG_ALL_STATIC=1" >> "$GITHUB_ENV"
