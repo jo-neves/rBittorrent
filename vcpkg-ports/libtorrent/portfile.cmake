@@ -13,6 +13,13 @@ vcpkg_replace_string("${SOURCE_PATH}/src/enum_net.cpp"
 )
 file(WRITE "${SOURCE_PATH}/include/libtorrent/aux_/route.h" "#error \"removed: APSL-2.0 code\"\n")
 
+# Line numbers, so that a crash report can lead to the line in libtorrent. They don't end up in the
+# app: scripts/split-debug-files.sh takes them out. vcpkg already does this on Windows.
+if(NOT VCPKG_TARGET_IS_WINDOWS)
+    string(APPEND VCPKG_C_FLAGS " -g1")
+    string(APPEND VCPKG_CXX_FLAGS " -g1")
+endif()
+
 vcpkg_cmake_configure(
     SOURCE_PATH "${SOURCE_PATH}"
     OPTIONS -Ddeprecated-functions=OFF -Dstatic_runtime=OFF

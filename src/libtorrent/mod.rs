@@ -265,6 +265,16 @@ mod ffi {
 // one that uses it.
 unsafe impl Send for ffi::Session {}
 
+/// Crashes inside the C++ code, by using a session that isn't there.
+#[cfg(test)]
+pub fn crash() {
+    // SAFETY: there is none. Only processes that are meant to crash call this.
+    let session = unsafe { cxx::UniquePtr::from_raw(std::ptr::without_provenance_mut(64)) };
+    let session: std::mem::ManuallyDrop<cxx::UniquePtr<ffi::Session>> =
+        std::mem::ManuallyDrop::new(session);
+    std::hint::black_box(session.pending_requests());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

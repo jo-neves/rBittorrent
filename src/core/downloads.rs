@@ -10,8 +10,8 @@ use super::{
     store::{Store, StoredTorrent},
 };
 use crate::libtorrent::{
-    Command, Config, Details, Engine, File, Problem, ProblemKind, ResumeData, State, TorrentStatus,
-    Updates,
+    Command, Config, Details, Engine, Event, EventKind, File, Problem, ProblemKind, ResumeData,
+    State, TorrentStatus, Updates,
 };
 use anyhow::{Context, Result, ensure};
 use parking_lot::Mutex;
@@ -119,9 +119,11 @@ impl Downloads {
             engine: Mutex::new(Some(engine)),
             recorder: Mutex::new(Some(recorder)),
         };
+        let count = saved.len();
         for torrent in saved {
             downloads.open(torrent, Log::default())?;
         }
+        tracing::info!("Opened {count} saved torrents");
         Ok(downloads)
     }
 
@@ -139,6 +141,19 @@ impl Downloads {
 
     /// Adds a torrent and starts it. Returns its id.
     pub fn add(&self, draft: &Draft, options: &AddOptions) -> Result<i64> {
+        match self.try_add(draft, options) {
+            Ok(id) => {
+                tracing::info!("Torrent {id} added");
+                Ok(id)
+            }
+            Err(error) => {
+                tracing::error!("We couldn't add a torrent: {error:#}");
+                Err(error)
+            }
+        }
+    }
+
+    fn try_add(&self, draft: &Draft, options: &AddOptions) -> Result<i64> {
         let torrent = draft.parse(options.folder, options.priorities)?;
         let mut tags = options.tags.to_vec();
         tags.sort_unstable();
@@ -170,12 +185,14 @@ impl Downloads {
     /// Stops a torrent until it is resumed, also after a restart.
     pub fn pause(&self, id: i64) -> Result<()> {
         self.check_exists(id)?;
+        tracing::info!("Torrent {id}: pause");
         self.send(Command::Pause(id))
     }
 
     /// Continues a torrent that was paused or stopped by an error.
     pub fn resume(&self, id: i64) -> Result<()> {
         self.check_exists(id)?;
+        tracing::info!("Torrent {id}: resume");
         self.send(Command::Resume(id))
     }
 
@@ -185,6 +202,8 @@ impl Downloads {
         // First, so that a crash right after this can't bring the torrent back.
         self.shared.store.lock().remove(id)?;
         let removed = self.shared.torrents.lock().remove(&id);
+        let files = if delete_files { " with its files" } else { "" };
+        tracing::info!("Torrent {id} removed{files}");
         self.shared.changed();
         self.send(Command::Remove {
             id,
@@ -196,6 +215,11 @@ impl Downloads {
     /// Sets the priority of a torrent's files, by their position in the torrent.
     pub fn set_file_priority(&self, id: i64, files: Vec<i32>, priority: Priority) -> Result<()> {
         self.check_exists(id)?;
+        tracing::info!(
+            "Torrent {id}: set the priority of {} files to {}",
+            files.len(),
+            priority.level()
+        );
         // The engine confirms this within a second. Until then, show what the user chose.
         if let Some(entry) = self.shared.torrents.lock().get_mut(&id)
             && let Some(details) = &mut entry.details
@@ -224,6 +248,7 @@ impl Downloads {
     /// Saves the settings and applies them.
     pub fn save_settings(&self, settings: Settings) -> Result<()> {
         settings.save(&mut self.shared.store.lock())?;
+        settings.log_changes(&self.settings());
         *self.shared.settings.lock() = settings;
         self.shared.changed();
         Ok(())
@@ -365,6 +390,7 @@ impl Shared {
                 self.save(&mut unsaved);
             }
             for problem in &problems {
+                log_problem(problem);
                 let message = describe(problem);
                 self.log(problem.id, message.clone());
                 (self.on_news)(News::Problem(message));
@@ -391,6 +417,7 @@ impl Shared {
             }
         }
         for event in &update.events {
+            log_event(event);
             if let Some(entry) = torrents.get_mut(&event.id) {
                 entry.log.add(log::describe(event));
             }
@@ -410,11 +437,53 @@ impl Shared {
         let result = self.store.lock().save(unsaved.values());
         match result {
             Ok(()) => unsaved.clear(),
-            Err(error) => (self.on_news)(News::Problem(format!(
-                "We couldn't save your progress: {error:#}. Check that your disk isn't full."
-            ))),
+            Err(error) => {
+                tracing::error!("We couldn't save the progress: {error:#}");
+                (self.on_news)(News::Problem(format!(
+                    "We couldn't save your progress: {error:#}. Check that your disk isn't full."
+                )));
+            }
         }
     }
+}
+
+/// Puts an event in the app's log. Unlike the torrent's own log, this may be shared, so it leaves
+/// out the event's subject and anything that a tracker said.
+fn log_event(event: &Event) {
+    let id = event.id;
+    match event.kind {
+        EventKind::Checked => tracing::info!("Torrent {id}: checked the files"),
+        EventKind::Resumed => tracing::info!("Torrent {id} resumed"),
+        EventKind::Paused => tracing::info!("Torrent {id} paused"),
+        EventKind::DetailsReceived => tracing::info!("Torrent {id}: got its details"),
+        EventKind::Finished => tracing::info!("Torrent {id} finished downloading"),
+        EventKind::TrackerFailed => tracing::warn!("Torrent {id}: a tracker didn't respond"),
+        EventKind::PieceFailed => tracing::warn!("Torrent {id}: got a damaged piece"),
+        _ => tracing::error!("Torrent {id} stopped: {}", cause(&event.reason)),
+    }
+}
+
+/// Puts a problem in the app's log, without its subject.
+fn log_problem(problem: &Problem) {
+    let id = problem.id;
+    let cause = cause(&problem.reason);
+    match problem.kind {
+        ProblemKind::Add => tracing::error!("Torrent {id}: we couldn't start it: {cause}"),
+        ProblemKind::Save => {
+            tracing::error!("Torrent {id}: we couldn't save its progress: {cause}");
+        }
+        ProblemKind::SetPriority => {
+            tracing::error!("Torrent {id}: we couldn't change file priorities: {cause}");
+        }
+        ProblemKind::DeleteFiles => tracing::error!("We couldn't delete files: {cause}"),
+        ProblemKind::Listen => tracing::error!("We couldn't accept connections: {cause}"),
+        _ => tracing::error!("The download engine stopped: {cause}"),
+    }
+}
+
+/// Returns what went wrong, without the file name that libtorrent can put in front of it.
+fn cause(reason: &str) -> &str {
+    reason.rsplit(": ").next().unwrap_or(reason)
 }
 
 /// Explains a problem to the user.
@@ -464,6 +533,7 @@ fn prioritize(files: &mut [File], chosen: &[i32], priority: Priority) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::report::logged;
     use crate::libtorrent::{ParsedTorrent, TorrentFile};
     use std::time::Duration;
     use tempfile::TempDir;
@@ -477,6 +547,73 @@ mod tests {
             reason: "broken".into(),
         });
         assert!(message.starts_with("We couldn't start an unnamed torrent: broken."));
+    }
+
+    #[test]
+    fn logs_events_and_problems_without_private_details() {
+        let folder = TempDir::new().unwrap();
+        let shared = Shared {
+            store: Mutex::new(Store::open(&folder.path().join("torrents.db")).unwrap()),
+            torrents: Mutex::new(BTreeMap::new()),
+            labels: Mutex::new(Labels::default()),
+            settings: Mutex::new(Settings::initial()),
+            on_news: Box::new(|_| ()),
+        };
+        let event = |kind, subject: &str, reason: &str| Event {
+            id: 7,
+            kind,
+            subject: subject.into(),
+            reason: reason.into(),
+        };
+        let problem = |kind, subject: &str, reason: &str| Problem {
+            id: 7,
+            kind,
+            subject: subject.into(),
+            reason: reason.into(),
+        };
+        let (sender, updates) = sync_channel(1);
+        sender
+            .send(Updates {
+                events: vec![
+                    event(EventKind::Finished, "", ""),
+                    event(
+                        EventKind::TrackerFailed,
+                        "https://t.example/secretkey",
+                        "secretkey isn't registered for Secret film",
+                    ),
+                    event(
+                        EventKind::Stopped,
+                        "",
+                        "Secret film: part 1/Secret: file.mkv: No space left on device",
+                    ),
+                ],
+                problems: vec![
+                    problem(ProblemKind::Save, "Secret film", "Input/output error"),
+                    problem(
+                        ProblemKind::Listen,
+                        "192.168.1.5 port 6881",
+                        "Address in use",
+                    ),
+                ],
+                ..Updates::default()
+            })
+            .unwrap();
+        drop(sender);
+
+        let log = logged(&folder.path().join("logs"), || shared.record(&updates));
+
+        for expected in [
+            "INFO Torrent 7 finished downloading",
+            "WARN Torrent 7: a tracker didn't respond",
+            "ERROR Torrent 7 stopped: No space left on device",
+            "ERROR Torrent 7: we couldn't save its progress: Input/output error",
+            "ERROR We couldn't accept connections: Address in use",
+        ] {
+            assert!(log.contains(expected), "missing {expected:?} in {log}");
+        }
+        for private in ["ecret", "192.168", "t.example"] {
+            assert!(!log.contains(private), "{private:?} in {log}");
+        }
     }
 
     #[test]

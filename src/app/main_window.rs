@@ -9,7 +9,7 @@ use super::{
     theme,
 };
 use crate::{
-    core::{LabelKind, Labels, Theme, Torrent},
+    core::{LabelKind, Labels, Reporter, Theme, Torrent},
     format,
 };
 use gpui_kit::{
@@ -29,12 +29,12 @@ use gpui_kit::{
     prelude::*,
     px, relative,
 };
-use std::{collections::BTreeMap, ops::Range, rc::Rc};
+use std::{collections::BTreeMap, ops::Range, rc::Rc, sync::Arc};
 
 pub struct MainWindow {
     library: Entity<Library>,
     filter: Filter,
-    versions: SharedString,
+    reporter: Arc<Reporter>,
     /// The torrents that pass the filter, oldest first.
     shown: Vec<i64>,
     list: ListState,
@@ -48,10 +48,9 @@ pub struct MainWindow {
 }
 
 impl MainWindow {
-    /// `versions` is shown to help with bug reports.
     pub fn new(
         library: Entity<Library>,
-        versions: SharedString,
+        reporter: Arc<Reporter>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -72,7 +71,7 @@ impl MainWindow {
         Self {
             library,
             filter: Filter::All,
-            versions,
+            reporter,
             list: ListState::new(shown.len(), ListAlignment::Top, px(400.)),
             shown,
             panels: BTreeMap::new(),
@@ -249,7 +248,7 @@ impl MainWindow {
                     .tooltip("Settings")
                     .accessibility_label("Settings")
                     .on_click(cx.listener(|main, _, window, cx| {
-                        settings::open(&main.library, window, cx);
+                        settings::open(&main.library, &main.reporter, window, cx);
                     })),
             )
     }
@@ -281,7 +280,7 @@ impl MainWindow {
                     div()
                         .text_sm()
                         .text_color(cx.theme().muted_foreground)
-                        .child(self.versions.clone()),
+                        .child(self.reporter.versions().to_owned()),
                 )
             })
             .into_any_element()

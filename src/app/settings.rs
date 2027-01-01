@@ -3,9 +3,9 @@
 use super::{
     folder_field,
     library::{Library, run},
-    pick_folder, theme,
+    pick_folder, report, theme,
 };
-use crate::core::{Settings, Theme};
+use crate::core::{Reporter, Settings, Theme};
 use gpui_kit::{
     App, Context, Entity, IntoElement, Render, Subscription, Window,
     component::{ActiveTheme, WindowExt, radio::RadioGroup, v_flex},
@@ -13,13 +13,21 @@ use gpui_kit::{
     prelude::*,
     px,
 };
+use std::sync::Arc;
 
 /// Opens the dialog.
-pub fn open(library: &Entity<Library>, window: &mut Window, cx: &mut App) {
+pub fn open(
+    library: &Entity<Library>,
+    reporter: &Arc<Reporter>,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let library = library.clone();
+    let reporter = Arc::clone(reporter);
     let form = cx.new(|cx| SettingsForm {
         _changes: cx.observe(&library, |_, _, cx| cx.notify()),
         library,
+        reporter,
     });
     window.open_dialog(cx, move |dialog, _, _| {
         dialog.title("Settings").w(px(480.)).child(form.clone())
@@ -28,6 +36,7 @@ pub fn open(library: &Entity<Library>, window: &mut Window, cx: &mut App) {
 
 struct SettingsForm {
     library: Entity<Library>,
+    reporter: Arc<Reporter>,
     _changes: Subscription,
 }
 
@@ -80,6 +89,18 @@ impl Render for SettingsForm {
                             });
                         }),
                     )),
+            )
+            .child(
+                v_flex()
+                    .gap_2()
+                    .items_start()
+                    .child(heading("Report a problem"))
+                    .child(
+                        div()
+                            .text_sm()
+                            .child("See what the app recorded on your computer. Nothing is sent."),
+                    )
+                    .child(report::button(&self.reporter)),
             )
     }
 }

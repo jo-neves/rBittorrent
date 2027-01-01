@@ -8,6 +8,7 @@ mod library;
 mod main_window;
 mod panel;
 mod peers;
+mod report;
 mod settings;
 mod sidebar;
 #[cfg(test)]
@@ -16,15 +17,13 @@ mod theme;
 
 pub use library::{Inbox, inbox};
 
-use crate::core::Downloads;
+use crate::core::{BadEnding, Downloads, Reporter};
 use anyhow::Result;
 use gpui_kit::{
     AnyElement, App, Bounds, ClickEvent, Context, ElementId, IntoElement, PathPromptOptions,
     Render, Role, SharedString, TestSupportExt, TitlebarOptions, Window, WindowBounds,
     WindowOptions,
-    component::{
-        ActiveTheme, Sizable, WindowExt, button::Button, h_flex, notification::Notification, v_flex,
-    },
+    component::{ActiveTheme, Sizable, button::Button, h_flex, v_flex},
     div,
     prelude::*,
     px, size,
@@ -38,14 +37,13 @@ use std::{
 
 /// What the interface needs from the rest of the app.
 pub struct Startup {
-    /// The app and engine versions.
-    pub versions: String,
     /// The user's torrents, or why they couldn't be opened.
     pub downloads: Result<Downloads>,
     /// Gets the news from `downloads`.
     pub inbox: Inbox,
-    /// A report about a crash that the user wasn't told about yet.
-    pub crash_report: Option<PathBuf>,
+    pub reporter: Reporter,
+    /// How the app ended last time, if the user should know.
+    pub bad_ending: Option<BadEnding>,
 }
 
 /// Runs the interface until the main window closes, then saves all progress.
@@ -67,11 +65,12 @@ pub fn run(startup: Startup) {
 
 fn open_main_window(startup: Startup, cx: &mut App) {
     let Startup {
-        versions,
         downloads,
         inbox,
-        crash_report,
+        reporter,
+        bad_ending,
     } = startup;
+    let reporter = Arc::new(reporter);
     let options = WindowOptions {
         titlebar: Some(TitlebarOptions {
             title: Some("rBittorrent".into()),
@@ -91,36 +90,51 @@ fn open_main_window(startup: Startup, cx: &mut App) {
     match downloads {
         Ok(downloads) => {
             let downloads = Arc::new(downloads);
-            let closing = Arc::clone(&downloads);
+            let closing = (Arc::clone(&downloads), Arc::clone(&reporter));
             cx.on_app_quit(move |_| {
                 // Here and not in a future, which GPUI only gives a moment to finish. On macOS,
                 // nothing after this is sure to run.
-                closing.close();
+                let (downloads, reporter) = &closing;
+                downloads.close();
+                reporter.end();
                 std::future::ready(())
             })
             .detach();
+            let for_window = Arc::clone(&reporter);
             let window = gpui_kit::open_window(options, cx, move |window, cx| {
                 let library = Library::open(downloads, inbox, window, cx);
-                if let Some(report) = crash_report {
-                    window.defer(cx, |window, cx| show_crash(report, window, cx));
+                if let Some(ending) = bad_ending {
+                    let reporter = Arc::clone(&for_window);
+                    window.defer(cx, move |window, cx| {
+                        report::show_bad_ending(ending, reporter, window, cx);
+                    });
                 }
-                cx.new(|cx| MainWindow::new(library, versions.into(), window, cx))
+                cx.new(|cx| MainWindow::new(library, for_window, window, cx))
             });
-            exit_if_it_fails(window, cx);
+            exit_if_it_fails(window, reporter, cx);
         }
         Err(error) => {
-            let message = format!("{error:#}").into();
-            let window =
-                gpui_kit::open_window(options, cx, |_, cx| cx.new(|_| StartupProblem { message }));
-            exit_if_it_fails(window, cx);
+            tracing::error!("We couldn't open the torrents: {error:#}");
+            let problem = StartupProblem {
+                message: format!("{error:#}").into(),
+                reporter: Arc::clone(&reporter),
+            };
+            let window = gpui_kit::open_window(options, cx, |_, cx| cx.new(|_| problem));
+            exit_if_it_fails(window, reporter, cx);
         }
     }
 }
 
 /// Ends the app if its window can't open.
-fn exit_if_it_fails<T: 'static>(window: gpui_kit::Task<Result<T>>, cx: &App) {
+fn exit_if_it_fails<T: 'static>(
+    window: gpui_kit::Task<Result<T>>,
+    reporter: Arc<Reporter>,
+    cx: &App,
+) {
     cx.spawn(async move |_| {
         if let Err(error) = window.await {
+            tracing::error!("We couldn't open the main window: {error:#}");
+            reporter.flush();
             eprintln!(
                 "We couldn't open the main window: {error:#}. Update your graphics driver, then open rBittorrent again."
             );
@@ -134,6 +148,7 @@ fn exit_if_it_fails<T: 'static>(window: gpui_kit::Task<Result<T>>, cx: &App) {
 /// Replaces the main window if the user's torrents can't be opened.
 struct StartupProblem {
     message: SharedString,
+    reporter: Arc<Reporter>,
 }
 
 impl Render for StartupProblem {
@@ -155,25 +170,8 @@ impl Render for StartupProblem {
                     .test_support()
                     .child(self.message.clone()),
             )
+            .child(report::button(&self.reporter))
     }
-}
-
-/// Tells the user that the app crashed last time, and where the report is.
-fn show_crash(report: PathBuf, window: &mut Window, cx: &mut App) {
-    let report: Arc<Path> = report.into();
-    window.push_notification(
-        Notification::warning(
-            "We saved a report on your computer. Nothing was sent. You can attach it to a bug report.",
-        )
-        .title("rBittorrent crashed last time")
-        .action(move |_, _, _| {
-            let report = Arc::clone(&report);
-            Button::new("show-report")
-                .label("Show report")
-                .on_click(move |_, _, cx| cx.reveal_path(&report))
-        }),
-        cx,
-    );
 }
 
 /// Names an element after the item it belongs to.
@@ -244,8 +242,13 @@ impl Picker {
             Self::Folder => "Check that your system's file picker works, then try again.",
             Self::TorrentFile => "Type the path instead.",
         };
-        format!("We couldn't open the file picker: {error:#}. {advice}")
+        picker_problem(error, advice)
     }
+}
+
+/// Explains that the system's file picker couldn't open, and what the user can do instead.
+fn picker_problem(error: &anyhow::Error, advice: &str) -> String {
+    format!("We couldn't open the file picker: {error:#}. {advice}")
 }
 
 /// Lets the user pick a file or folder. Nothing happens if they cancel.
@@ -268,7 +271,10 @@ fn pick_path<T: 'static>(
                     picked(view, path, window, cx);
                 }
             }
-            Err(error) => show_problem(kind.problem(&error), window, cx),
+            Err(error) => {
+                tracing::error!("We couldn't open the file picker: {error:#}");
+                show_problem(kind.problem(&error), window, cx);
+            }
         });
     })
     .detach();

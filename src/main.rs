@@ -9,48 +9,85 @@ mod libtorrent;
 mod terminal;
 
 use anyhow::{Context, Result};
+use core::{
+    Reporter,
+    report::crash_helper::{self, CrashWatch},
+};
 use std::{
     io,
     path::{Path, PathBuf},
-    process::ExitCode,
+    process::{Command, ExitCode},
     time::Duration,
 };
 
 fn main() -> ExitCode {
     let versions = versions(&libtorrent::libtorrent_version());
     // `args` would panic on a file name that is not valid Unicode.
-    if std::env::args_os().skip(1).any(|arg| arg == "--version") {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.iter().any(|arg| arg == "--version") {
         println!("{versions}");
         return ExitCode::SUCCESS;
     }
+    if let [option, crashes, socket] = &args[..]
+        && option == crash_helper::OPTION
+    {
+        return exit_code(crash_helper::run(crashes, socket, versions));
+    }
     let data = match data_folder() {
         Ok(data) => data,
-        Err(error) => {
-            eprintln!("{error:#}");
-            return ExitCode::FAILURE;
-        }
+        Err(error) => return exit_code(Err(error)),
     };
-    let crashes = data.join("crashes");
-    core::crash::report_panics(crashes.clone(), versions.clone());
-    let mut args = std::env::args_os().skip(1);
-    if args.next().is_some_and(|arg| arg == "--terminal") {
-        if let Err(error) = run_terminal(&data, args.next().map(PathBuf::from)) {
-            eprintln!("{error:#}");
-            return ExitCode::FAILURE;
-        }
-        return ExitCode::SUCCESS;
-    }
+    let reporter = Reporter::open(&data, versions);
+    reporter.record();
+    tracing::info!("Started rBittorrent {}", env!("CARGO_PKG_VERSION"));
+    // Until the end, because dropping it stops watching.
+    let _watch = watch_for_crashes(&reporter)
+        .inspect_err(|error| tracing::error!("Crashes in libtorrent won't be reported: {error:#}"));
 
+    let mut args = args.into_iter();
+    if args.next().is_some_and(|arg| arg == "--terminal") {
+        let result = run_terminal(&data, args.next().map(PathBuf::from));
+        if let Err(error) = &result {
+            tracing::error!("{error:#}");
+        }
+        tracing::info!("Closed");
+        reporter.flush();
+        return exit_code(result);
+    }
     let (inbox, on_news) = app::inbox();
     let downloads = open_downloads(&data, on_news);
-    let crash_report = crash_report_to_show(&crashes, &downloads);
+    let bad_ending = if downloads.is_ok() {
+        reporter.begin().unwrap_or_else(|error| {
+            tracing::error!("{error:#}");
+            None
+        })
+    } else {
+        // Another copy of the app may be running.
+        None
+    };
     app::run(app::Startup {
-        versions,
         downloads,
         inbox,
-        crash_report,
+        reporter,
+        bad_ending,
     });
     ExitCode::SUCCESS
+}
+
+/// Shows an error in the terminal, if there is one.
+fn exit_code(result: Result<()>) -> ExitCode {
+    let Err(error) = result else {
+        return ExitCode::SUCCESS;
+    };
+    eprintln!("{error:#}");
+    ExitCode::FAILURE
+}
+
+/// Starts this program again, as the helper that reports crashes outside Rust.
+fn watch_for_crashes(reporter: &Reporter) -> Result<CrashWatch> {
+    let mut helper = Command::new(std::env::current_exe()?);
+    helper.arg(crash_helper::OPTION);
+    crash_helper::watch(helper, reporter.crashes())
 }
 
 /// Returns where the app keeps everything except downloads.
@@ -87,18 +124,6 @@ fn open_downloads(
     core::Downloads::start(&data.join("torrents.db"), &config, on_news)
 }
 
-/// Returns a crash report that the user wasn't told about yet, if the main window can show it.
-fn crash_report_to_show(crashes: &Path, downloads: &Result<core::Downloads>) -> Option<PathBuf> {
-    // Without the torrents, there is no main window. The report stays new for the next start.
-    if downloads.is_err() {
-        return None;
-    }
-    core::crash::take_new_report(crashes).unwrap_or_else(|error| {
-        eprintln!("We couldn't check for crash reports: {error:#}");
-        None
-    })
-}
-
 /// Names the app and engine versions, for bug reports and `--version`.
 fn versions(libtorrent: &str) -> String {
     format!(
@@ -110,25 +135,6 @@ fn versions(libtorrent: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::{Downloads, tests::support::config};
-    use tempfile::TempDir;
-
-    #[test]
-    fn keeps_a_crash_report_until_the_torrents_open() {
-        let root = TempDir::new().unwrap();
-        let crashes = root.path().join("crashes");
-        std::fs::create_dir(&crashes).unwrap();
-        std::fs::write(crashes.join("2027-01-01.new.txt"), "crash").unwrap();
-        let start = || Downloads::start(&root.path().join("torrents.db"), &config(), |_| {});
-
-        let open = start();
-        let already_running = start();
-        assert!(already_running.is_err());
-        assert_eq!(crash_report_to_show(&crashes, &already_running), None);
-
-        let report = crash_report_to_show(&crashes, &open).unwrap();
-        assert_eq!(std::fs::read_to_string(report).unwrap(), "crash");
-    }
 
     #[test]
     fn versions_name_the_app_and_the_engine() {

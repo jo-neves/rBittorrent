@@ -12,18 +12,34 @@ publish = false
 [dependencies]
 anyhow = "1"
 async-channel = "2"
+backtrace = "0.3"
+cpp_demangle = "0.6"
+crash-handler = "0.8"
 cxx = "1"
 dirs = "6"
+futures-executor = "0.3"
 gpui-kit = "1.2"
 jiff = "1"
+minidump = "0.28"
+# Without the default features, which disassemble code to guess more about a crash.
+minidump-processor = { version = "0.28", default-features = false }
+# Only unwinds. The "debuginfo" feature also finds names, but brings an HTTP client.
+minidump-unwind = { version = "0.28", features = ["debuginfo-unwind"] }
+minidumper = "0.11"
+object = { version = "0.40", default-features = false, features = ["read", "std"] }
+os_info = { version = "3", default-features = false }
 parking_lot = "0.12"
+regex = "1"
 rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
+rustc-demangle = "0.1"
+tempfile = "3"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
 ulid = "3"
 
 [dev-dependencies]
 gpui-kit = { version = "1.2", features = ["test-support"] }
 sha1 = "0.11"
-tempfile = "3"
 
 [build-dependencies]
 cxx-build = "1"
@@ -31,7 +47,7 @@ embed-resource = "3"
 pkg-config = "0.3"
 
 [lints.rust]
-# Only src/libtorrent may opt out.
+# Only src/libtorrent and src/core/report/crash_hook.rs may opt out.
 unsafe_code = "deny"
 
 [lints.clippy]
@@ -46,7 +62,10 @@ lto = "fat"
 [profile.release-gui]
 inherits = "release"
 panic = "unwind"
-strip = true
+# Crash reports need the names of functions. scripts/split-debug-files.sh moves the line numbers,
+# which are much bigger, out of the app.
+debug = "line-tables-only"
+strip = "none"
 
 [package.metadata.packager]
 product-name = "rBittorrent"

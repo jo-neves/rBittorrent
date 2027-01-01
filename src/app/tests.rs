@@ -7,7 +7,7 @@ use crate::core::{
 };
 use gpui_kit::{
     AnyWindowHandle, Entity, MouseButton, TestAppContext, WindowAppearance,
-    component::Theme as ActiveTheme,
+    component::{Theme as ActiveTheme, WindowExt},
     test::{ElementSnapshot, TestEventExt, TestQueryExt, TestWindowExt},
 };
 use std::{
@@ -40,6 +40,7 @@ impl<'a> Ui<'a> {
         downloads.save_settings(settings).unwrap();
         let downloads = Arc::new(downloads);
         let for_library = Arc::clone(&downloads);
+        let reporter = Arc::new(Reporter::open(root, "test versions".into()));
         let (window, main) = cx
             .update(|cx| {
                 if !cx.has_global::<ActiveTheme>() {
@@ -48,7 +49,7 @@ impl<'a> Ui<'a> {
                 }
                 gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                     let library = Library::open(for_library, inbox, window, cx);
-                    cx.new(|cx| MainWindow::new(library, "test".into(), window, cx))
+                    cx.new(|cx| MainWindow::new(library, reporter, window, cx))
                 })
             })
             .await
@@ -568,22 +569,50 @@ async fn shows_problems_and_crashes(cx: &mut TestAppContext) {
         // The same problem again doesn't pile up.
         show_problem("The disk is full".into(), window, cx);
         show_problem("The disk is full".into(), window, cx);
-        show_crash(root.path().join("report.txt"), window, cx);
+        let reporter = Arc::new(Reporter::open(root.path(), "test versions".into()));
+        report::show_bad_ending(BadEnding::Crashed, reporter, window, cx);
         assert_eq!(window.notifications(cx).len(), 2);
     });
-    ui.wait_for_label("Show report");
+    ui.click_label("View report");
+    ui.wait_for_label("Copy report");
+}
+
+#[gpui_kit::test]
+async fn shares_a_report_from_the_settings(cx: &mut TestAppContext) {
+    let root = TempDir::new().unwrap();
+    fs::create_dir(root.path().join("logs")).unwrap();
+    let log = (0..10_000).fold(String::new(), |log, line| log + &format!("line {line}\n"));
+    fs::write(root.path().join("logs/rbittorrent.log"), log).unwrap();
+    let mut ui = Ui::open(root.path(), cx).await;
+
+    ui.click_label("Settings");
+    ui.click_label("View report");
+    ui.click_label("Copy report");
+    let copied = ui.cx.read_from_clipboard().unwrap().text().unwrap();
+    assert!(copied.starts_with("test versions\n"), "{copied}");
+    assert!(copied.contains("line 9999\n"));
+    assert!(!copied.contains("line 0\n"));
+
+    let file = root.path().join("saved.md");
+    ui.click_label("Save report");
+    ui.cx.simulate_new_path_selection(|_| Some(file.clone()));
+    ui.wait_for("the file", |_, _| {
+        fs::read_to_string(&file).is_ok_and(|text| text.contains("line 9999\n"))
+    });
+    assert!(fs::read_to_string(&file).unwrap().contains("line 0\n"));
 }
 
 #[gpui_kit::test]
 fn explains_why_torrents_cannot_be_opened(cx: &mut TestAppContext) {
+    let root = TempDir::new().unwrap();
     cx.update(|cx| {
         gpui_kit::init(cx);
         theme::load(cx);
         let startup = Startup {
-            versions: "test".into(),
+            reporter: Reporter::open(root.path(), "test versions".into()),
             downloads: Err(anyhow::anyhow!("rBittorrent is already open.")),
             inbox: inbox().0,
-            crash_report: None,
+            bad_ending: None,
         };
         open_main_window(startup, cx);
     });
@@ -593,6 +622,7 @@ fn explains_why_torrents_cannot_be_opened(cx: &mut TestAppContext) {
     let label = cx
         .update_window(window, |_, window, cx| {
             window.render_frame(cx);
+            assert_eq!(window.find_all_by_label("View report").len(), 1);
             window.find("startup-problem").label().map(str::to_owned)
         })
         .unwrap();

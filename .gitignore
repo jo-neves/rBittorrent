@@ -26,5 +26,6 @@ rustc-ice-*.txt
 # Native libraries built by vcpkg
 /vcpkg_installed
 
-# Installers
+# Installers and debug files
 /dist
+/debug-files*

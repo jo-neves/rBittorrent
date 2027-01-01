@@ -20,7 +20,7 @@ fi
 if found=$(find src -path src/libtorrent -prune -o -type f -print | grep -E '\.(c|cc|cpp|cxx|h|hh|hpp|hxx|m|mm)$'); then
   report "C and C++ files belong in src/libtorrent:" "$found"
 fi
-if found=$(grep -rn 'unsafe_code' src --include='*.rs' | grep -v '^src/libtorrent/'); then
-  report "Only src/libtorrent may change the unsafe_code lint:" "$found"
+if found=$(grep -rn 'unsafe_code' src --include='*.rs' | grep -vE '^src/(libtorrent/|core/report/crash_hook\.rs:)'); then
+  report "Only src/libtorrent and src/core/report/crash_hook.rs may change the unsafe_code lint:" "$found"
 fi
 exit "$status"

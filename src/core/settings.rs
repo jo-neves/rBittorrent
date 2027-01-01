@@ -63,6 +63,16 @@ impl Settings {
         })
     }
 
+    /// Puts what differs from `old` in the app's log, except for the folder's name.
+    pub(super) fn log_changes(&self, old: &Self) {
+        if self.theme != old.theme {
+            tracing::info!("Changed the theme to {}", self.theme.key());
+        }
+        if self.folder != old.folder {
+            tracing::info!("Changed the download folder");
+        }
+    }
+
     pub(super) fn save(&self, store: &mut Store) -> Result<()> {
         store.save_settings(&[(THEME, self.theme.key()), (FOLDER, text(&self.folder)?)])
     }

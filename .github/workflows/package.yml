@@ -30,7 +30,8 @@ jobs:
       CARGO_INCREMENTAL: 0
       # linuxdeploy is itself an AppImage, and runners have no FUSE to mount it.
       APPIMAGE_EXTRACT_AND_RUN: 1
-      # linuxdeploy's own strip is too old for current system libraries. Our binary is already stripped.
+      # linuxdeploy's own strip is too old for current system libraries, and would remove the names
+      # that crash reports need.
       NO_STRIP: 1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -61,6 +62,10 @@ jobs:
         run: ./scripts/install-apprun.sh
 
       - run: cargo build --locked --profile release-gui
+      - name: Move the debug files out of the app
+        run: ./scripts/split-debug-files.sh
+      - name: Pack the debug files
+        run: tar czf "debug-files-$RUNNER_OS.tar.gz" debug-files
       - name: Build installers
         run: ~/.packager/bin/cargo-packager packager --profile release-gui --formats ${{ matrix.formats }}
 
@@ -75,4 +80,10 @@ jobs:
             dist/*.AppImage
             dist/*.dmg
             dist/*.exe
+          if-no-files-found: error
+      # A separate artifact, so that the release can keep them apart from the installers.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: debug-files-${{ runner.os }}
+          path: debug-files-*.tar.gz
           if-no-files-found: error

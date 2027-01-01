@@ -343,6 +343,8 @@ fn label_error(error: rusqlite::Error, kind: LabelKind, name: &str) -> Error {
     if error.sqlite_extended_error_code() == Some(rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE) {
         return anyhow!("You already have a {noun} called {name}. Choose another name.");
     }
+    // Not above: that one is for the user to solve, and has the name.
+    tracing::error!("We couldn't save a {noun}: {error}");
     Error::new(error).context(format!("We couldn't save the {noun}"))
 }
 

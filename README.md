@@ -45,7 +45,16 @@ Private torrents only use their own trackers. Add them from a `.torrent` file: a
 Everything except your downloads is in the `rbittorrent` folder, in `~/.local/share` on Linux, `~/Library/Application Support` on macOS and `%LOCALAPPDATA%` on Windows:
 
 - `torrents.db` has your torrents, their progress, and your settings.
-- `crashes/` has a report for each crash. rBittorrent tells you about a new one the next time it opens, and never sends it anywhere. A crash inside libtorrent leaves no report.
+- `logs/` has the app's log: what it did and which errors it hit, in at most two files of 1 MB.
+- `crashes/` has a report for each of the last 10 crashes, including crashes inside libtorrent.
+
+### Report a problem
+
+Open **Settings**, then select **View report**. Check the text, copy it, and paste it into a [GitHub issue](https://github.com/jo-neves/rBittorrent/issues). **Save report** keeps the whole log in a file instead.
+
+If rBittorrent crashed or didn't close properly, it offers the same report the next time you open it. rBittorrent never sends anything by itself.
+
+Issues are public, so the log and crash reports leave out the names of torrents and files, links, hashes, trackers, network addresses, and folders. Torrents appear as numbers.
 
 ## Use from a terminal
 
@@ -98,8 +107,9 @@ Everything is one Cargo package.
 
 | Folder | Contents |
 |---|---|
-| `src/libtorrent/` | Wrapper around the libtorrent C++ library. The only place for C++ and `unsafe`; it never uses the rest of the app. |
+| `src/libtorrent/` | Wrapper around the libtorrent C++ library. The only place for C++; it never uses the rest of the app. Besides it, only `src/core/report/crash_hook.rs` may use `unsafe`. |
 | `src/core/` | What the app does with torrents, and the SQLite database that remembers them. No interface code. |
+| `src/core/report/` | The app's log, crash reports, and the helper process that notices crashes outside Rust |
 | `src/app/` | The interface. It never waits for the disk or the network. |
 | `src/terminal.rs` | The `--terminal` commands |
 | `src/format.rs` | How sizes, speeds and states read, in the window and the terminal |
@@ -134,6 +144,16 @@ Every merge to `master` publishes a release. If several land while one is being 
 | anything else | 0.1.0 to 0.1.1 |
 
 After a release, merge `master` back into `next`. Squashing gives `master` a new commit, and without this the next release pull request would show conflicts.
+
+### Read a crash report
+
+Each line of the stack trace has an offset in the app, like `rbittorrent+0x1a2b3c`. To get the line of code, unpack the release's `debug-files-Linux.tar.gz` and run:
+
+```sh
+addr2line -Cfie debug-files/rbittorrent.debug 0x1a2b3c
+```
+
+On macOS, use `atos -o <file in rbittorrent.dSYM> -offset 0x1a2b3c`. On Windows, use `llvm-symbolizer --relative-address --obj=rbittorrent.exe 0x1a2b3c` with the `.pdb` next to the app.
 
 ## Licence
 

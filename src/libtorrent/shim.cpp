@@ -14,6 +14,7 @@
 #include <libtorrent/version.hpp>
 #include <libtorrent/write_resume_data.hpp>
 #include <algorithm>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -48,6 +49,9 @@ lt::session_params session_params(SessionOptions const& options) {
     // libtorrent drops answers once the queue is full, and every save answers once per torrent. The
     // default only has room for 6000. This is a limit, not memory that gets reserved.
     settings.set_int(lt::settings_pack::alert_queue_size, 1'000'000);
+    // Never map files into memory. For mapped files, libtorrent replaces the system's handlers for
+    // invalid memory access, which the app needs to report crashes.
+    settings.set_int(lt::settings_pack::mmap_file_size_cutoff, std::numeric_limits<int>::max());
     return lt::session_params(std::move(settings));
 }
 

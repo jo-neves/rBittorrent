@@ -133,6 +133,7 @@ pub fn run(
     window
         .spawn(cx, async move |cx| {
             if let Err(error) = job.await {
+                tracing::error!("{error:#}");
                 // Fails only if the window closed meanwhile.
                 let _ = cx.update(|window, cx| show_problem(format!("{error:#}"), window, cx));
             }
@@ -143,7 +144,7 @@ pub fn run(
 /// Names the notification of a problem by its text.
 struct ProblemNotification;
 
-/// Shows a problem until the user closes it, since it may need something from them.
+/// Shows a problem that is already in the log until the user closes it, since it may need something from them.
 pub fn show_problem(problem: String, window: &mut Window, cx: &mut App) {
     eprintln!("{}", crate::terminal::printable(&problem));
     let text = SharedString::from(problem);

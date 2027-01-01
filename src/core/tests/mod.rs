@@ -3,7 +3,8 @@
 pub mod support;
 
 use super::{
-    AddOptions, Downloads, Draft, LabelKind, News, Priority, Settings, Theme, store::Store,
+    AddOptions, Downloads, Draft, LabelKind, News, Priority, Settings, Theme, report::logged,
+    store::Store,
 };
 use crate::libtorrent::{ParsedTorrent, State, TorrentStatus, TrackerState, parse_torrent_file};
 use anyhow::Result;
@@ -109,6 +110,44 @@ fn add(downloads: &Downloads, source: &str, folder: &Path) -> Result<i64> {
         tags: &[],
     };
     downloads.add(&Draft::read(source)?, &options)
+}
+
+#[test]
+fn logs_what_the_user_does_without_private_details() {
+    let root = TempDir::new().unwrap();
+    let client = Client::open(root.path());
+    let tracker = "http://127.0.0.1:1/5ecre7passkey5ecre7/announce";
+    let torrent = Torrent::new("Secret film.mkv", &content(1), tracker, false);
+    let mut settings = client.downloads.settings();
+    settings.theme = Theme::Grey;
+    settings.folder = root.path().join("Secret folder");
+
+    let log = logged(&root.path().join("logs"), || {
+        let id = client.add(&torrent);
+        // Twice is an error.
+        add(&client.downloads, &torrent.magnet(tracker), &client.folder).unwrap_err();
+        client.downloads.pause(id).unwrap();
+        client.downloads.resume(id).unwrap();
+        client.downloads.save_settings(settings).unwrap();
+        client.downloads.remove(id, true).unwrap();
+    });
+
+    let lines: Vec<_> = log
+        .lines()
+        .map(|line| line.split_once(' ').unwrap().1)
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "INFO Torrent 1 added",
+            "ERROR We couldn't add a torrent: You already added this torrent.",
+            "INFO Torrent 1: pause",
+            "INFO Torrent 1: resume",
+            "INFO Changed the theme to grey",
+            "INFO Changed the download folder",
+            "INFO Torrent 1 removed with its files",
+        ]
+    );
 }
 
 #[test]

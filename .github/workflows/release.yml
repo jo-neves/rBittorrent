@@ -67,7 +67,8 @@ jobs:
           TAG: v${{ needs.version.outputs.version }}
         run: |
           mkdir release
-          cp artifacts/installers-*/* release/
+          # The debug files too: workflow artifacts expire, and crash reports of old versions don't.
+          cp artifacts/installers-*/* artifacts/debug-files-*/* release/
           (cd release && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
           gh release create "$TAG" --target "$GITHUB_SHA" --title "rBittorrent ${TAG#v}" \
             --notes-file artifacts/notes/notes.md release/*
