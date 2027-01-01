@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: taiki-e/install-action@3e258e9f8bebcb4a8b78db183a4c155b8469827b # v2.91.15
+        with:
+          tool: cargo-audit@0.23.0,cargo-deny@0.22.3
+      - name: Install deslop-please
+        env:
+          ARCHIVE: deslop-please-x86_64-unknown-linux-musl-v0.3.0.tar.gz
+          SHA256: e14473cc75c707dbfb277cecebc336ba88de27412dfc534da69b24513ac98676
+        run: |
+          curl -fsSL -O "https://github.com/deterministic-machines/deslop-please/releases/download/v0.3.0/$ARCHIVE"
+          echo "$SHA256  $ARCHIVE" | sha256sum -c
+          tar xzf "$ARCHIVE" -C ~/.cargo/bin deslop-please
+          rm "$ARCHIVE"
+      - name: Formatting
+        run: cargo fmt --check
+      - name: Known vulnerabilities
+        if: ${{ !cancelled() }}
+        run: cargo audit
+      - name: Dependency licences and sources
+        if: ${{ !cancelled() }}
+        run: cargo deny check bans licenses sources
+      - name: Code structure
+        if: ${{ !cancelled() }}
+        run: deslop-please --lang rust
+      - name: The libtorrent wrapper uses no app code
+        if: ${{ !cancelled() }}
+        run: ./scripts/check-wrapper-boundary.sh
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, triplet: x64-linux-release }
+          - { os: macos-15, triplet: arm64-osx-release }
+          - { os: windows-2025, triplet: x64-windows-static-md-release }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/libtorrent
+        with:
+          triplet: ${{ matrix.triplet }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+
+  package:
+    uses: ./.github/workflows/package.yml
+    with:
+      version: ""

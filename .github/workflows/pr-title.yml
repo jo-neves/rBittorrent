@@ -1,0 +1,23 @@
+name: PR title
+
+# master only takes squash merges, so a PR's title becomes the commit that sets the next version.
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions: {}
+
+jobs:
+  conventional:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Follows Conventional Commits
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          pattern='^(build|chore|ci|docs|feat|fix|perf|refactor|revert|style|test)(\([a-z0-9-]+\))?!?: .+'
+          if [[ ! "$TITLE" =~ $pattern ]]; then
+            echo "::error::Start the PR title with a type, such as \"feat: add magnet links\". The next version number depends on it."
+            exit 1
+          fi

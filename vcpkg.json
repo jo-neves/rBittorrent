@@ -1,0 +1,5 @@
+{
+  "dependencies": ["libtorrent"],
+  "builtin-baseline": "e9adee4ffe1961b5fcb1376b7c330f996067612b",
+  "vcpkg-configuration": { "overlay-ports": ["./vcpkg-ports"] }
+}
