@@ -52,6 +52,8 @@ icons = ["assets/icon.png", "assets/icon.ico"]
 out-dir = "dist"
 
 [package.metadata.packager.deb]
+# The default is made from the product name: "r-bittorrent".
+package-name = "rbittorrent"
 # The last three are loaded while the app runs, so they don't show up as linked libraries.
 depends = [
   "libc6 (>= 2.39)",
@@ -74,4 +76,4 @@ signing-identity = "-"
 
 [package.metadata.packager.nsis]
 # Installs for one user, so Windows doesn't ask for administrator rights.
-install-mode = "currentUser"
+installer-mode = "currentUser"

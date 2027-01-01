@@ -30,6 +30,8 @@ jobs:
       CARGO_INCREMENTAL: 0
       # linuxdeploy is itself an AppImage, and runners have no FUSE to mount it.
       APPIMAGE_EXTRACT_AND_RUN: 1
+      # linuxdeploy's own strip is too old for current system libraries. Our binary is already stripped.
+      NO_STRIP: 1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/libtorrent
@@ -53,6 +55,10 @@ jobs:
         env:
           VERSION: ${{ inputs.version }}
         run: ./scripts/set-version.sh "$VERSION"
+
+      - name: Install the AppImage launcher
+        if: runner.os == 'Linux'
+        run: ./scripts/install-apprun.sh
 
       - run: cargo build --locked --profile release-gui
       - name: Build installers

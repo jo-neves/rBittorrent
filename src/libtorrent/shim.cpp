@@ -1,4 +1,4 @@
-#include "rbittorrent/src/libtorrent/shim.h"
+#include "shim.h"
 #include <libtorrent/version.hpp>
 
 namespace rbittorrent {
