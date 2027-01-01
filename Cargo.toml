@@ -18,6 +18,7 @@ gpui-kit = { version = "1.2", features = ["test-support"] }
 
 [build-dependencies]
 cxx-build = "1"
+embed-resource = "3"
 pkg-config = "0.3"
 
 [lints.rust]
@@ -41,7 +42,11 @@ strip = true
 [package.metadata.packager]
 product-name = "rBittorrent"
 identifier = "io.github.jo-neves.rbittorrent"
-category = "Network"
+# Without these, Windows shows "github" as the publisher and the .deb has no maintainer.
+publisher = "jo-neves"
+authors = ["jo-neves"]
+# cargo-packager only takes names from its own list. This one maps to "Network" on Linux.
+category = "Entertainment"
 license-file = "LICENSE"
 icons = ["assets/icon.png", "assets/icon.ico"]
 out-dir = "dist"
@@ -62,6 +67,8 @@ depends = [
 ]
 
 [package.metadata.packager.macos]
+# vcpkg builds libtorrent for the macOS version of the CI runner, so older systems can't run it.
+minimum-system-version = "15.0"
 # "-" is an ad-hoc signature. Apple Silicon refuses to open an app without any signature.
 signing-identity = "-"
 

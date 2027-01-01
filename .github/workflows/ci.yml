@@ -35,16 +35,16 @@ jobs:
       - name: Formatting
         run: cargo fmt --check
       - name: Known vulnerabilities
-        if: always()
+        if: ${{ !cancelled() }}
         run: cargo audit
       - name: Dependency licences and sources
-        if: always()
+        if: ${{ !cancelled() }}
         run: cargo deny check bans licenses sources
       - name: Code structure
-        if: always()
+        if: ${{ !cancelled() }}
         run: deslop-please --lang rust
       - name: The libtorrent wrapper uses no app code
-        if: always()
+        if: ${{ !cancelled() }}
         run: ./scripts/check-wrapper-boundary.sh
 
   test:

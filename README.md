@@ -10,8 +10,8 @@ Get the latest installer from [Releases](https://github.com/jo-neves/rBittorrent
 
 | System | File |
 |---|---|
-| Linux (x64) | `.deb`, or `.AppImage` for other distributions |
-| macOS (Apple Silicon) | `.dmg` |
+| Linux (x64, glibc 2.39 or later) | `.deb`, or `.AppImage` for other distributions |
+| macOS 15 or later (Apple Silicon) | `.dmg` |
 | Windows (x64) | `.exe` |
 
 The installers aren't signed yet, so your system may warn you when you open them. `SHA256SUMS` in each release lets you check your download.
@@ -25,7 +25,7 @@ On Fedora:
 ```sh
 sudo dnf install gcc-c++ rb_libtorrent-devel openssl-devel boost-devel \
   libxkbcommon-devel libxkbcommon-x11-devel wayland-devel libxcb-devel \
-  fontconfig-devel freetype-devel alsa-lib-devel
+  fontconfig-devel freetype-devel
 cargo run
 ```
 
@@ -69,7 +69,7 @@ Every pull request runs the same checks, plus tests and installer builds on all 
 
 ### Releases
 
-Every merge to `master` publishes a release. `master` only takes squash merges, so the pull request's title becomes the commit that decides the version, following [Conventional Commits](https://www.conventionalcommits.org):
+Every merge to `master` publishes a release. If several land while one is being built, the next release includes them all. `master` only takes squash merges, so the pull request's title becomes the commit that decides the version, following [Conventional Commits](https://www.conventionalcommits.org):
 
 | Title starts with | Version change |
 |---|---|

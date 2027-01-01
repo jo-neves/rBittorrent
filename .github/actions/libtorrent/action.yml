@@ -15,8 +15,8 @@ runs:
       run: |
         sudo apt-get update -q
         sudo apt-get install -yq --no-install-recommends \
-          autoconf automake libasound2-dev libfontconfig-dev libtool libwayland-dev \
-          libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers pkg-config xvfb
+          autoconf automake libfontconfig-dev libtool libwayland-dev \
+          libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers pkg-config
 
     - name: Install macOS packages
       if: runner.os == 'macOS'

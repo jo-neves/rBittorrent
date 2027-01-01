@@ -7,7 +7,8 @@ on:
 permissions:
   contents: read
 
-# Releases go out one at a time, in order.
+# Releases go out one at a time. GitHub keeps only the newest waiting run and cancels the others;
+# their commits go out with the next release.
 concurrency:
   group: release
 

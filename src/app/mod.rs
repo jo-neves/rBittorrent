@@ -68,13 +68,18 @@ fn open_main_window(versions: SharedString, cx: &mut App) {
             size(px(1100.), px(720.)),
             cx,
         ))),
+        // Linux desktops use this to find the icon in rbittorrent.desktop.
+        app_id: Some("rbittorrent".into()),
         ..Default::default()
     };
     let window = gpui_kit::open_window(options, cx, |_, cx| cx.new(|_| MainWindow { versions }));
-    cx.spawn(async move |cx| {
+    cx.spawn(async move |_| {
         if let Err(error) = window.await {
-            eprintln!("We couldn't open the main window: {error:#}");
-            cx.update(|cx| cx.quit());
+            eprintln!(
+                "We couldn't open the main window: {error:#}. Update your graphics driver, then open rBittorrent again."
+            );
+            // Quitting normally would report success to whatever started the app.
+            std::process::exit(1);
         }
     })
     .detach();

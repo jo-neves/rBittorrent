@@ -7,7 +7,8 @@ mod libtorrent;
 
 fn main() {
     let versions = versions(&libtorrent::libtorrent_version());
-    if std::env::args().skip(1).any(|arg| arg == "--version") {
+    // `args` would panic on a file name that is not valid Unicode.
+    if std::env::args_os().skip(1).any(|arg| arg == "--version") {
         println!("{versions}");
         return;
     }
