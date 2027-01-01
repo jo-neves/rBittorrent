@@ -2,7 +2,7 @@
 
 A desktop BitTorrent client for Linux, Windows and macOS, written in Rust with [GPUI](https://www.gpui.rs). The goal is to play videos and music while they download.
 
-**Status:** early development. You can install and open the app, but it can't download torrents yet.
+**Status:** early development. Downloads work from a terminal, but not in the window yet.
 
 ## Install
 
@@ -15,6 +15,31 @@ Get the latest installer from [Releases](https://github.com/jo-neves/rBittorrent
 | Windows (x64) | `.exe` |
 
 The installers aren't signed yet, so your system may warn you when you open them. `SHA256SUMS` in each release lets you check your download.
+
+## Download from a terminal
+
+```sh
+rbittorrent --terminal ~/Downloads
+```
+
+Without a folder, downloads go to your system's downloads folder. Then type commands:
+
+| Command | What it does |
+|---|---|
+| `add <magnet link or .torrent file>` | Start a download |
+| `list` | Show all torrents |
+| `pause <number>`, `resume <number>` | Pause or continue a torrent |
+| `remove <number>` | Remove a torrent and keep its files |
+| `delete <number>` | Remove a torrent and delete its files |
+| `quit` | Save and close |
+
+Torrents continue where they stopped the next time you run this. Progress is saved every 10 seconds, so a crash costs little.
+
+Private torrents only use their own trackers. Add them from a `.torrent` file: a magnet link doesn't say that its torrent is private, so rBittorrent looks for it in the public DHT until the details arrive.
+
+On Windows, the installed app has no terminal. Build from source and use `cargo run -- --terminal` instead.
+
+Torrents and their progress are stored in `rbittorrent/torrents.db`, in `~/.local/share` on Linux, `~/Library/Application Support` on macOS and `%LOCALAPPDATA%` on Windows.
 
 ## Build from source
 
@@ -47,7 +72,9 @@ Everything is one Cargo package.
 | Folder | Contents |
 |---|---|
 | `src/libtorrent/` | Wrapper around the libtorrent C++ library. The only place for C++ and `unsafe`; it never uses the rest of the app. |
+| `src/core/` | What the app does with torrents, and the SQLite database that remembers them. No interface code. |
 | `src/app/` | The interface |
+| `src/terminal.rs` | The `--terminal` commands |
 | `vcpkg-ports/` | Recipe that builds libtorrent 2.0 the same way on every system |
 | `scripts/` | Checks and release steps used by CI |
 

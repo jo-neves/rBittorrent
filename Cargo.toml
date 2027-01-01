@@ -10,11 +10,18 @@ repository = "https://github.com/jo-neves/rBittorrent"
 publish = false
 
 [dependencies]
+anyhow = "1"
 cxx = "1"
+dirs = "6"
 gpui-kit = "1.2"
+parking_lot = "0.12"
+rusqlite = { version = "0.44", features = ["bundled"] }
+ulid = "3"
 
 [dev-dependencies]
 gpui-kit = { version = "1.2", features = ["test-support"] }
+sha1 = "0.11"
+tempfile = "3"
 
 [build-dependencies]
 cxx-build = "1"
