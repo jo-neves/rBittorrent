@@ -16,7 +16,8 @@ pub fn name(status: &TorrentStatus) -> &str {
 /// Formats a speed with a unit that keeps it short.
 pub fn speed(bytes_per_second: i32) -> String {
     let speed = f64::from(bytes_per_second);
-    if speed < 1e6 {
+    // From here on, one decimal would round up to 1000.0 kB/s.
+    if speed < 999_950. {
         format!("{:.1} kB/s", speed / 1e3)
     } else {
         format!("{:.1} MB/s", speed / 1e6)
@@ -116,6 +117,14 @@ mod tests {
         assert_eq!(size(1_550_000), "1.5 MB");
         assert_eq!(size(4_700_000_000), "4.7 GB");
         assert_eq!(size(i64::MAX), "9223372.0 TB");
+    }
+
+    #[test]
+    fn picks_a_unit_that_keeps_speeds_short() {
+        assert_eq!(speed(0), "0.0 kB/s");
+        assert_eq!(speed(999_949), "999.9 kB/s");
+        assert_eq!(speed(999_950), "1.0 MB/s");
+        assert_eq!(speed(1_250_000), "1.2 MB/s");
     }
 
     #[test]

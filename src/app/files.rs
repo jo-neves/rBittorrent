@@ -195,7 +195,7 @@ impl FileTree {
             .count();
         let progress = self.has_progress.then(|| {
             let done = files.iter().map(|file| file.done).sum();
-            format!("{}%", format::percent(done, node.size))
+            format!("{}%", percent(done, node.size))
         });
         let muted = cx.theme().muted_foreground;
 
@@ -348,6 +348,14 @@ fn nodes(files: &[&TorrentFile]) -> Vec<Node> {
     nodes
 }
 
+/// Returns how much of a file or folder is done. An empty one has nothing left to download.
+fn percent(done: i64, size: i64) -> u8 {
+    match size {
+        0 => 100,
+        size => format::percent(done, size),
+    }
+}
+
 /// Returns how far to indent. Very deep folders aren't indented further, to leave room for names.
 fn depth(folders: usize) -> u8 {
     const MAX: u8 = 20;
@@ -389,6 +397,13 @@ mod tests {
             "a 30", "-1 10", "-b 20", "--1 10", "--2 10", "a b 10", "-c 10", "z 10",
         ];
         assert_eq!(lines(&tree), expected);
+    }
+
+    #[test]
+    fn an_empty_file_is_complete() {
+        assert_eq!(percent(0, 0), 100);
+        assert_eq!(percent(0, 10), 0);
+        assert_eq!(percent(5, 10), 50);
     }
 
     #[gpui_kit::test]

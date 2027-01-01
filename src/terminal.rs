@@ -18,6 +18,7 @@ pause <number>                       Pause a torrent
 resume <number>                      Continue a torrent
 remove <number>                      Remove a torrent and keep its files
 delete <number>                      Remove a torrent and delete its files
+help                                 Show these commands
 quit                                 Save and close";
 
 /// Runs commands from `input` until `quit` or its end. New downloads go into `folder`.
@@ -191,6 +192,13 @@ mod tests {
         assert!(output.contains("There's no torrent 4."), "{output}");
         // Nothing runs after `quit`.
         assert!(!output.contains("No torrents yet."), "{output}");
+    }
+
+    #[test]
+    fn shows_the_commands_again_on_request() {
+        let root = TempDir::new().unwrap();
+        let output = session(&root, "help\n");
+        assert_eq!(output.matches(HELP).count(), 2, "{output}");
     }
 
     #[test]

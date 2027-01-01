@@ -166,6 +166,31 @@ fn downloads_a_torrent_file() {
 }
 
 #[test]
+fn logs_that_a_download_finished_only_once() {
+    const FINISHED: &str = "Finished downloading";
+    let (seeder, leecher) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let tracker = Tracker::start();
+    let data = content(PIECES);
+    let torrent = Torrent::new("once.bin", &data, &tracker.url(), false);
+    let has = |client: &Client, id, text: &str| {
+        let log = client.downloads.log(id);
+        log.iter().any(|entry| entry.text == text)
+    };
+    let _seeder = Client::seed(seeder.path(), &torrent, &data, &tracker);
+
+    let client = Client::open(leecher.path());
+    let id = client.add(&torrent);
+    wait_for("the download", || has(&client, id, FINISHED));
+    drop(client);
+
+    // Nothing is left to download after a restart.
+    let client = Client::open(leecher.path());
+    wait_for("the check", || has(&client, id, "Checked the files"));
+    client.wait_until_complete();
+    assert!(!has(&client, id, FINISHED));
+}
+
+#[test]
 fn downloads_a_private_torrent() {
     let (seeder, leecher) = (TempDir::new().unwrap(), TempDir::new().unwrap());
     let tracker = Tracker::start();
@@ -246,6 +271,32 @@ fn downloads_again_after_a_restart_if_it_could_not_write() {
 
     let client = Client::open(leecher.path());
     client.wait_until_complete();
+}
+
+#[cfg(unix)]
+#[test]
+fn logs_only_once_that_it_cannot_write() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (seeder, leecher) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let tracker = Tracker::start();
+    let data = content(PIECES);
+    let torrent = Torrent::new("blocked.bin", &data, &tracker.url(), false);
+    let client = Client::open(leecher.path());
+    let id = client.add(&torrent);
+    let count = |start: &str| {
+        let log = client.downloads.log(id);
+        log.iter().filter(|it| it.text.starts_with(start)).count()
+    };
+    wait_for("the check", || count("Checked the files") == 1);
+
+    // libtorrent handles this like a full disk: the torrent goes on, and every block fails.
+    fs::set_permissions(&client.folder, fs::Permissions::from_mode(0o500)).unwrap();
+    let _seeder = Client::seed(seeder.path(), &torrent, &data, &tracker);
+    wait_for("the problem", || count("Stopped: ") > 0);
+    // The other blocks fail right after the first.
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(count("Stopped: "), 1, "{:?}", client.downloads.log(id));
 }
 
 #[test]
@@ -374,7 +425,7 @@ fn reports_a_tracker_that_fails() {
 
     let log = client.downloads.log(id);
     assert_eq!(log[0].text, "Added");
-    let expected = format!("Tracker {tracker} didn't respond");
+    let expected = format!("Tracker {tracker} isn't working");
     assert!(
         log.iter().any(|entry| entry.text.starts_with(&expected)),
         "{log:?}"
@@ -538,6 +589,9 @@ fn changes_nothing_after_closing() {
     add(&client.downloads, source.to_str().unwrap(), root.path()).unwrap_err();
     assert_eq!(client.only().id, id);
     assert_eq!(client.downloads.saved_resume_data().len(), 1);
+
+    let error = client.downloads.remove(id, true).unwrap_err().to_string();
+    assert!(error.contains("couldn't delete its files"), "{error}");
 }
 
 /// Opens a client and collects the problems it reports.
@@ -630,6 +684,23 @@ fn reports_priorities_it_cannot_set_and_closes_quickly() {
         problems.lock()[0].starts_with("We couldn't change the file priorities of season"),
         "{problems:?}"
     );
+
+    // libtorrent reports the file and then the torrent, which is the same event to the user.
+    let stops = || {
+        let log = downloads.log(id);
+        log.iter()
+            .filter(|it| it.text.starts_with("Stopped: "))
+            .count()
+    };
+    assert_eq!(stops(), 1, "{:?}", downloads.log(id));
+
+    // The same problem is news again once the user tried to continue.
+    downloads.resume(id).unwrap();
+    for priority in [Priority::Skip, Priority::Normal] {
+        downloads.set_file_priority(id, vec![0], priority).unwrap();
+    }
+    wait_for("the problem again", || stops() > 1);
+    assert_eq!(stops(), 2, "{:?}", downloads.log(id));
 
     // Closing would wait 10 seconds for an answer that never comes.
     let start = Instant::now();

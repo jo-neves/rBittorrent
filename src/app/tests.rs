@@ -12,13 +12,16 @@ use gpui_kit::{
 };
 use std::{
     collections::BTreeMap,
-    fs, thread,
+    env, fs,
+    process::Command,
+    thread,
     time::{Duration, Instant},
 };
 use tempfile::TempDir;
 
 /// Nothing answers here, so torrents with this tracker stay alone.
 const NO_TRACKER: &str = "http://127.0.0.1:1/announce";
+const NO_WINDOW_FOLDER: &str = "RBITTORRENT_TEST_NO_WINDOW_FOLDER";
 
 /// The open app.
 struct Ui<'a> {
@@ -48,7 +51,7 @@ impl<'a> Ui<'a> {
                     theme::load(cx);
                 }
                 gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                    let library = Library::open(for_library, inbox, window, cx);
+                    let library = Library::open(for_library, inbox, Jobs::default(), window, cx);
                     cx.new(|cx| MainWindow::new(library, reporter, window, cx))
                 })
             })
@@ -627,4 +630,98 @@ fn explains_why_torrents_cannot_be_opened(cx: &mut TestAppContext) {
         })
         .unwrap();
     assert_eq!(label.as_deref(), Some("rBittorrent is already open."));
+}
+
+/// Opens everything that closing must finish, as if the app had just started.
+fn start(root: &Path) -> (Downloads, Inbox, Reporter) {
+    let (inbox, on_news) = inbox();
+    let downloads = Downloads::start(&root.join("torrents.db"), &config(), on_news).unwrap();
+    let reporter = Reporter::open(root, "test versions".into());
+    reporter.begin().unwrap();
+    (downloads, inbox, reporter)
+}
+
+#[gpui_kit::test]
+fn quitting_closes_everything(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let root = TempDir::new().unwrap();
+    let (downloads, inbox, reporter) = start(root.path());
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        theme::load(cx);
+        let startup = Startup {
+            downloads: Ok(downloads),
+            inbox,
+            reporter,
+            bad_ending: None,
+        };
+        open_main_window(startup, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 1);
+    assert!(root.path().join("running").exists());
+
+    cx.quit();
+
+    assert!(!root.path().join("running").exists());
+}
+
+#[test]
+fn closing_finishes_jobs_before_the_engine_stops() {
+    let root = TempDir::new().unwrap();
+    let (downloads, _inbox, reporter) = start(root.path());
+    let torrent = Torrent::new("late.bin", &content(1), NO_TRACKER, false);
+    let id = add(&downloads, root.path(), &torrent);
+    let downloads = Arc::new(downloads);
+    let jobs = Jobs::default();
+    let (done, _) = jobs.queue();
+    let for_job = Arc::clone(&downloads);
+    let job = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(50));
+        let result = for_job.pause(id);
+        drop(done);
+        result
+    });
+
+    close(&jobs, &downloads, &reporter);
+
+    job.join().unwrap().unwrap();
+    downloads.resume(id).unwrap_err();
+    assert!(!root.path().join("running").exists());
+}
+
+#[test]
+fn closes_and_reports_failure_if_the_window_cannot_open() {
+    let root = TempDir::new().unwrap();
+    let output = Command::new(env::current_exe().unwrap())
+        .args(["--exact", "app::tests::app_without_a_window"])
+        .args(["--ignored", "--nocapture"])
+        .env(NO_WINDOW_FOLDER, root.path())
+        .output()
+        .unwrap();
+
+    let errors = String::from_utf8_lossy(&output.stderr);
+    // A failed test would end with 101.
+    assert_eq!(output.status.code(), Some(1), "{errors}");
+    assert!(
+        errors.contains("We couldn't open the main window: no graphics."),
+        "{errors}"
+    );
+    assert!(root.path().join("torrents.db").exists());
+    assert!(!root.path().join("running").exists());
+}
+
+/// Runs in its own process, because it ends the process.
+#[gpui_kit::test]
+#[ignore = "started by closes_and_reports_failure_if_the_window_cannot_open"]
+fn app_without_a_window(cx: &mut TestAppContext) {
+    let Some(root) = env::var_os(NO_WINDOW_FOLDER).map(PathBuf::from) else {
+        return;
+    };
+    cx.executor().allow_parking();
+    let (downloads, _inbox, reporter) = start(&root);
+    let window = gpui_kit::Task::ready(Err::<(), _>(anyhow::anyhow!("no graphics")));
+    let on_failure = move || close(&Jobs::default(), &downloads, &reporter);
+    cx.update(|cx| exit_if_it_fails(window, on_failure, cx));
+    cx.run_until_parked();
 }

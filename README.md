@@ -71,6 +71,7 @@ Without a folder, downloads go to your system's downloads folder. Then type comm
 | `pause <number>`, `resume <number>` | Pause or continue a torrent |
 | `remove <number>` | Remove a torrent and keep its files |
 | `delete <number>` | Remove a torrent and delete its files |
+| `help` | Show these commands |
 | `quit` | Save and close |
 
 These are the same torrents as in the window, so close one before you open the other.
@@ -147,7 +148,7 @@ After a release, merge `master` back into `next`. Squashing gives `master` a new
 
 ### Read a crash report
 
-Each line of the stack trace has an offset in the app, like `rbittorrent+0x1a2b3c`. To get the line of code, unpack the release's `debug-files-Linux.tar.gz` and run:
+If libtorrent crashed, each line of the stack trace has an offset in the app, like `rbittorrent+0x1a2b3c`. If Rust code panicked, the report names the line of code that did, and only on Windows does the stack trace have offsets, like `+0x1a2b3c`. To get the line of code for an offset, unpack the release's `debug-files-Linux.tar.gz` and run:
 
 ```sh
 addr2line -Cfie debug-files/rbittorrent.debug 0x1a2b3c

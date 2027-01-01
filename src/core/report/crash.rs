@@ -35,8 +35,7 @@ pub fn report_panics(folder: PathBuf, versions: String, log: Option<AppLog>) {
 /// Saves a report that the user hasn't been told about.
 pub fn save(folder: &Path, versions: &str, text: &str) -> Result<()> {
     let time = ZonedDateTime::now();
-    let name = time.strftime("%Y-%m-%d %H-%M-%S%.6f");
-    let path = folder.join(format!("{name}{NEW}"));
+    let path = folder.join(file_name(&time));
     let report = format!(
         "{}\n{versions}\n{text}\n",
         time.strftime("%Y-%m-%d %H:%M:%S")
@@ -44,6 +43,13 @@ pub fn save(folder: &Path, versions: &str, text: &str) -> Result<()> {
     fs::create_dir_all(folder)
         .and_then(|()| fs::write(&path, report))
         .with_context(|| format!("We couldn't save a crash report in {}", folder.display()))
+}
+
+/// Names the report of a crash at `time`.
+fn file_name(time: &ZonedDateTime) -> String {
+    // In UTC, because the names sort the reports, and local time can go back.
+    let name = time.timestamp().strftime("%Y-%m-%d %H-%M-%S%.6f");
+    format!("{name}{NEW}")
 }
 
 /// Returns the reports that the user hasn't been told about, oldest first: one crash can cause the
@@ -89,7 +95,7 @@ fn files(folder: &Path) -> Result<Vec<PathBuf>> {
             files.push(path);
         }
     }
-    // Names start with the time, so this also sorts by age.
+    // Names start with the time in UTC, so this also sorts by age.
     files.sort();
     Ok(files)
 }
@@ -157,6 +163,15 @@ mod tests {
         assert!(cause.is_some() && cause < effect, "{reports}");
         assert_eq!(take_new_reports(&folder).unwrap(), None);
         assert_eq!(new_reports(&folder).unwrap(), None);
+    }
+
+    #[test]
+    fn names_sort_by_time_when_the_clock_goes_back() {
+        let summer: ZonedDateTime = "2026-10-25T02:50:00+02:00[+02:00]".parse().unwrap();
+        let winter: ZonedDateTime = "2026-10-25T02:10:00+01:00[+01:00]".parse().unwrap();
+        assert!(summer < winter);
+        assert_eq!(file_name(&summer), "2026-10-25 00-50-00.000000.new.txt");
+        assert!(file_name(&summer) < file_name(&winter));
     }
 
     #[test]

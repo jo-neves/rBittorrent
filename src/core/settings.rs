@@ -1,7 +1,7 @@
 //! The user's choices for the whole app.
 
 use super::store::Store;
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
 const THEME: &str = "theme";
@@ -80,10 +80,22 @@ impl Settings {
 
 /// Returns a folder as text, which is how the database and libtorrent keep it.
 pub(super) fn text(folder: &Path) -> Result<&str> {
-    folder
-        .to_str()
-        .ok_or_else(|| {
-            anyhow!("We can't use this download folder, because its name isn't valid text.")
-        })
-        .context("Choose another folder")
+    folder.to_str().context(
+        "We can't use this download folder, because its name isn't valid text. Choose another folder.",
+    )
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    #[test]
+    fn says_what_is_wrong_with_a_folder_before_what_to_do() {
+        let error = text(Path::new(OsStr::from_bytes(b"/\xff"))).unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            "We can't use this download folder, because its name isn't valid text. Choose another folder."
+        );
+    }
 }

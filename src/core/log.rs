@@ -51,7 +51,7 @@ pub fn describe(event: &Event) -> String {
         EventKind::Paused => "Paused".to_owned(),
         EventKind::DetailsReceived => "Got the torrent's details from a peer".to_owned(),
         EventKind::Finished => "Finished downloading".to_owned(),
-        EventKind::TrackerFailed => format!("Tracker {subject} didn't respond: {reason}"),
+        EventKind::TrackerFailed => format!("Tracker {subject} isn't working: {reason}"),
         EventKind::PieceFailed => "Downloaded a damaged piece. We'll download it again.".to_owned(),
         _ => format!("Stopped: {reason}"),
     }

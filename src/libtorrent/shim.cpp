@@ -303,6 +303,7 @@ void Session::pause(std::int64_t id) {
 void Session::resume(std::int64_t id) {
     auto const torrent = torrents_.find(id);
     if (torrent == torrents_.end()) return;
+    stopped_.erase(id);
     // A torrent that hit an error stays stopped until the error is cleared, and one that couldn't write,
     // such as to a full disk, until it leaves upload mode.
     torrent->second.clear_error();
@@ -317,6 +318,8 @@ bool Session::remove(std::int64_t id, bool delete_files) {
     session_.remove_torrent(torrent->second, delete_files ? lt::session::delete_files : lt::remove_flags_t{});
     if (delete_files) ++pending_requests_;
     new_priorities_.erase(id);
+    checked_.erase(id);
+    stopped_.erase(id);
     ids_.erase(torrent->second);
     torrents_.erase(torrent);
     return true;
@@ -338,6 +341,22 @@ void Session::set_file_priority(std::int64_t id, rust::Slice<const std::int32_t>
     if (!has_new_priorities(id, torrent->second)) return;
     new_priorities_.erase(id);
     request_resume_data(torrent->second, {});
+}
+
+// Checks if an alert says something that earlier ones about the torrent didn't.
+bool Session::is_news(lt::alert const* alert, std::int64_t id) {
+    if (lt::alert_cast<lt::torrent_checked_alert>(alert)) checked_.insert(id);
+    // Also sent during the check if all files are already there, such as at every start.
+    if (lt::alert_cast<lt::torrent_finished_alert>(alert)) return checked_.count(id) != 0;
+    if (auto const* file = lt::alert_cast<lt::file_error_alert>(alert)) {
+        // The only error that doesn't stop the torrent.
+        if (file->error == boost::system::errc::not_enough_memory) return true;
+        // Every block that couldn't be written sends one.
+        return stopped_.insert(id).second;
+    }
+    // Follows a file error, which also names the file.
+    if (lt::alert_cast<lt::torrent_error_alert>(alert)) return stopped_.insert(id).second;
+    return true;
 }
 
 // Checks if a torrent uses all priorities that were set.
@@ -395,7 +414,8 @@ Updates Session::take_updates() {
         if (auto const* about = dynamic_cast<lt::torrent_alert const*>(alert)) {
             auto const id = ids_.find(about->handle);
             Event happened;
-            if (id != ids_.end() && to_event(alert, id->second, happened)) updates.events.push_back(std::move(happened));
+            if (id != ids_.end() && is_news(alert, id->second) && to_event(alert, id->second, happened))
+                updates.events.push_back(std::move(happened));
         }
         if (auto const* changed = lt::alert_cast<lt::state_update_alert>(alert)) {
             for (auto const& status : changed->status) {

@@ -205,11 +205,17 @@ impl Downloads {
         let files = if delete_files { " with its files" } else { "" };
         tracing::info!("Torrent {id} removed{files}");
         self.shared.changed();
-        self.send(Command::Remove {
+        let sent = self.send(Command::Remove {
             id,
             name: removed.map_or_else(String::new, |entry| entry.torrent.status.name),
             delete_files,
-        })
+        });
+        // The torrent is gone from the list, so nothing else would tell the user about its files.
+        ensure!(
+            sent.is_ok() || !delete_files,
+            "We removed the torrent, but couldn't delete its files, because the download engine has stopped. Delete them yourself, then close rBittorrent and open it again."
+        );
+        sent
     }
 
     /// Sets the priority of a torrent's files, by their position in the torrent.
@@ -457,7 +463,7 @@ fn log_event(event: &Event) {
         EventKind::Paused => tracing::info!("Torrent {id} paused"),
         EventKind::DetailsReceived => tracing::info!("Torrent {id}: got its details"),
         EventKind::Finished => tracing::info!("Torrent {id} finished downloading"),
-        EventKind::TrackerFailed => tracing::warn!("Torrent {id}: a tracker didn't respond"),
+        EventKind::TrackerFailed => tracing::warn!("Torrent {id}: a tracker isn't working"),
         EventKind::PieceFailed => tracing::warn!("Torrent {id}: got a damaged piece"),
         _ => tracing::error!("Torrent {id} stopped: {}", cause(&event.reason)),
     }
@@ -604,7 +610,7 @@ mod tests {
 
         for expected in [
             "INFO Torrent 7 finished downloading",
-            "WARN Torrent 7: a tracker didn't respond",
+            "WARN Torrent 7: a tracker isn't working",
             "ERROR Torrent 7 stopped: No space left on device",
             "ERROR Torrent 7: we couldn't save its progress: Input/output error",
             "ERROR We couldn't accept connections: Address in use",

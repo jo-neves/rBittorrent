@@ -2,13 +2,21 @@
 
 use crate::core::{Downloads, Labels, News, Settings, Torrent};
 use anyhow::Result;
-use async_channel::{Receiver, bounded};
+use async_channel::{Receiver, Sender, bounded};
 use gpui_kit::{
     App, Context, Entity, SharedString, Task, Window,
     component::{WindowExt, notification::Notification},
     prelude::*,
 };
-use std::sync::Arc;
+use parking_lot::Mutex;
+use std::{
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
+
+/// How long closing waits for jobs, for example if a disk stops responding.
+const JOBS_DEADLINE: Duration = Duration::from_secs(10);
 
 /// Enough for a burst. Problems also go to the torrent's log, so a lost one can still be found.
 const WAITING_PROBLEMS: usize = 100;
@@ -34,6 +42,38 @@ pub fn inbox() -> (Inbox, impl Fn(News) + Send + Sync + 'static) {
     (Inbox { changes, problems }, deliver)
 }
 
+/// The jobs that change something, which run one after another. Outlives the window, so that closing
+/// can wait for them.
+#[derive(Clone, Default)]
+pub struct Jobs {
+    /// Closes when the last job that was started is done.
+    last: Arc<Mutex<Option<Receiver<()>>>>,
+}
+
+impl Jobs {
+    /// Queues a job. Returns what to drop once it is done, and what closes once it may start.
+    pub fn queue(&self) -> (Sender<()>, Option<Receiver<()>>) {
+        let (done, last) = bounded(1);
+        (done, self.last.lock().replace(last))
+    }
+
+    /// Waits until all jobs are done, or until `limit` has passed.
+    fn wait(&self, limit: Duration) {
+        let Some(last) = self.last.lock().take() else {
+            return;
+        };
+        let deadline = Instant::now() + limit;
+        while !last.is_closed() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Waits for changes that the user made right before closing. Otherwise, they would be lost.
+    pub fn finish(&self) {
+        self.wait(JOBS_DEADLINE);
+    }
+}
+
 /// Views observe this to redraw when something changed.
 pub struct Library {
     downloads: Arc<Downloads>,
@@ -41,8 +81,7 @@ pub struct Library {
     pub torrents: Vec<Torrent>,
     pub labels: Labels,
     pub settings: Settings,
-    /// Closes when the last job that was started is done.
-    last_job: Option<Receiver<()>>,
+    jobs: Jobs,
 }
 
 impl Library {
@@ -50,6 +89,7 @@ impl Library {
     pub fn open(
         downloads: Arc<Downloads>,
         inbox: Inbox,
+        jobs: Jobs,
         window: &mut Window,
         cx: &mut App,
     ) -> Entity<Self> {
@@ -68,7 +108,7 @@ impl Library {
                 labels: downloads.labels(),
                 settings: downloads.settings(),
                 downloads,
-                last_job: None,
+                jobs,
             }
         });
         window
@@ -100,8 +140,7 @@ impl Library {
         cx: &mut Context<Self>,
         job: impl FnOnce(&Downloads) -> Result<T> + Send + 'static,
     ) -> Task<Result<T>> {
-        let (done, last_job) = bounded::<()>(1);
-        let previous = self.last_job.replace(last_job);
+        let (done, previous) = self.jobs.queue();
         let downloads = Arc::clone(&self.downloads);
         cx.background_spawn(async move {
             if let Some(previous) = previous {
@@ -153,4 +192,36 @@ pub fn show_problem(problem: String, window: &mut Window, cx: &mut App) {
         .id1::<ProblemNotification>(text)
         .autohide(false);
     window.push_notification(notification, cx);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closing_waits_for_the_last_job() {
+        let jobs = Jobs::default();
+        let (first, previous) = jobs.queue();
+        assert!(previous.is_none());
+        let (second, previous) = jobs.queue();
+        assert!(!previous.unwrap().is_closed());
+        drop(first);
+        let job = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            drop(second);
+        });
+
+        let start = Instant::now();
+        jobs.finish();
+
+        assert!(start.elapsed() >= Duration::from_millis(50));
+        job.join().unwrap();
+    }
+
+    #[test]
+    fn closing_gives_up_on_a_stuck_job() {
+        let jobs = Jobs::default();
+        let (_stuck, _) = jobs.queue();
+        jobs.wait(Duration::from_millis(20));
+    }
 }

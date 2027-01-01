@@ -21,7 +21,7 @@ static PATTERNS: LazyLock<[(Regex, &str); 5]> = LazyLock::new(|| {
         ),
         (r"\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b", "<address>"),
         // Names of computers and files.
-        (r"(?i)\b[a-z0-9_-]+(?:\.[a-z0-9_-]+)*\.[a-z][a-z0-9]+\b(?::\d+)?", "<name>"),
+        (r"\b[\w-]+(?:\.[\w-]+)*\.\p{L}[\p{L}\p{N}]+\b(?::\d+)?", "<name>"),
     ]
     .map(|(pattern, replacement)| (regex(pattern), replacement))
 });
@@ -93,6 +93,8 @@ mod tests {
                 "Host <name> is down",
             ),
             ("Can't write My.Film.2026.mkv", "Can't write <name>"),
+            ("Can't write Фильм.2026.mkv", "Can't write <name>"),
+            ("Host пример.рф:6969 is down", "Host <name> is down"),
             (
                 "Torrent 3b2a1c9d8e7f60514233445566778899aabbccdd failed",
                 "Torrent <id> failed",

@@ -133,10 +133,7 @@ struct Writer {
 impl Writer {
     fn open(folder: &Path, skipped: Arc<AtomicUsize>) -> io::Result<Self> {
         fs::create_dir_all(folder)?;
-        let file = File::options()
-            .create(true)
-            .append(true)
-            .open(folder.join(NEWEST))?;
+        let file = append_to(&folder.join(NEWEST))?;
         Ok(Self {
             folder: folder.to_owned(),
             file,
@@ -173,19 +170,35 @@ impl Writer {
     fn write(&mut self, mut line: String) -> io::Result<()> {
         line.push('\n');
         // Asked each time, because a second copy of the app writes to the same file until it closes.
-        if self.file.metadata()?.len() + line.len() as u64 > MAX_FILE {
-            self.start_new_file()?;
+        let length = line.len() as u64;
+        if !has_room(&self.file, length)? {
+            self.start_new_file(length)?;
         }
         self.file.write_all(line.as_bytes())
     }
 
     /// Keeps the full file as the older one, and deletes the one from before it.
-    fn start_new_file(&mut self) -> io::Result<()> {
+    fn start_new_file(&mut self, length: u64) -> io::Result<()> {
         let newest = self.folder.join(NEWEST);
+        // A second copy of the app may have done this already. Doing it again would delete the full
+        // file instead of the one from before it.
+        self.file = append_to(&newest)?;
+        if has_room(&self.file, length)? {
+            return Ok(());
+        }
         fs::rename(&newest, self.folder.join(OLDER))?;
-        self.file = File::options().create(true).append(true).open(newest)?;
+        self.file = append_to(&newest)?;
         Ok(())
     }
+}
+
+fn append_to(path: &Path) -> io::Result<File> {
+    File::options().create(true).append(true).open(path)
+}
+
+/// Checks if a log file stays within its limit with `length` more bytes.
+fn has_room(file: &File, length: u64) -> io::Result<bool> {
+    Ok(file.metadata()?.len() + length <= MAX_FILE)
 }
 
 /// Logs what `log` does on this thread into `folder`, and returns the whole log.
@@ -259,6 +272,22 @@ mod tests {
         assert!(files.iter().all(|&size| size <= MAX_FILE), "{files:?}");
         assert!(log.lines().last().unwrap().contains(" 2499 "));
         assert!(!log.contains(" INFO 0 word"));
+    }
+
+    #[test]
+    fn a_second_copy_of_the_app_keeps_the_older_file() {
+        let root = TempDir::new().unwrap();
+        let open = || Writer::open(root.path(), Arc::new(AtomicUsize::new(0))).unwrap();
+        let (mut first, mut second) = (open(), open());
+        // Almost the whole limit, so that nothing else fits.
+        first.write("old ".repeat(249_999)).unwrap();
+        first.write("new ".repeat(100_000)).unwrap();
+
+        second.write("from the second copy".into()).unwrap();
+
+        let log = read(root.path()).unwrap();
+        assert!(log.starts_with("old "));
+        assert!(log.ends_with("new \nfrom the second copy\n"));
     }
 
     #[test]

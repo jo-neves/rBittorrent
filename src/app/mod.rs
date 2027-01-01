@@ -28,7 +28,7 @@ use gpui_kit::{
     prelude::*,
     px, size,
 };
-use library::{Library, show_problem};
+use library::{Jobs, Library, show_problem};
 use main_window::MainWindow;
 use std::{
     path::{Path, PathBuf},
@@ -90,28 +90,31 @@ fn open_main_window(startup: Startup, cx: &mut App) {
     match downloads {
         Ok(downloads) => {
             let downloads = Arc::new(downloads);
-            let closing = (Arc::clone(&downloads), Arc::clone(&reporter));
+            let jobs = Jobs::default();
+            let close = {
+                let (downloads, jobs) = (Arc::clone(&downloads), jobs.clone());
+                let reporter = Arc::clone(&reporter);
+                move || close(&jobs, &downloads, &reporter)
+            };
+            let on_quit = close.clone();
             cx.on_app_quit(move |_| {
                 // Here and not in a future, which GPUI only gives a moment to finish. On macOS,
                 // nothing after this is sure to run.
-                let (downloads, reporter) = &closing;
-                downloads.close();
-                reporter.end();
+                on_quit();
                 std::future::ready(())
             })
             .detach();
-            let for_window = Arc::clone(&reporter);
             let window = gpui_kit::open_window(options, cx, move |window, cx| {
-                let library = Library::open(downloads, inbox, window, cx);
+                let library = Library::open(downloads, inbox, jobs, window, cx);
                 if let Some(ending) = bad_ending {
-                    let reporter = Arc::clone(&for_window);
+                    let reporter = Arc::clone(&reporter);
                     window.defer(cx, move |window, cx| {
                         report::show_bad_ending(ending, reporter, window, cx);
                     });
                 }
-                cx.new(|cx| MainWindow::new(library, for_window, window, cx))
+                cx.new(|cx| MainWindow::new(library, reporter, window, cx))
             });
-            exit_if_it_fails(window, reporter, cx);
+            exit_if_it_fails(window, close, cx);
         }
         Err(error) => {
             tracing::error!("We couldn't open the torrents: {error:#}");
@@ -120,24 +123,33 @@ fn open_main_window(startup: Startup, cx: &mut App) {
                 reporter: Arc::clone(&reporter),
             };
             let window = gpui_kit::open_window(options, cx, |_, cx| cx.new(|_| problem));
-            exit_if_it_fails(window, reporter, cx);
+            // Not `end`: another copy of the app may be running.
+            exit_if_it_fails(window, move || reporter.flush(), cx);
         }
     }
 }
 
-/// Ends the app if its window can't open.
+/// Finishes what the user started, saves all progress, and notes that the app closed properly.
+fn close(jobs: &Jobs, downloads: &Downloads, reporter: &Reporter) {
+    jobs.finish();
+    downloads.close();
+    reporter.end();
+}
+
+/// Ends the app if its window can't open. Calls `close` first, because exiting skips what normally
+/// runs when the app quits.
 fn exit_if_it_fails<T: 'static>(
     window: gpui_kit::Task<Result<T>>,
-    reporter: Arc<Reporter>,
+    close: impl FnOnce() + 'static,
     cx: &App,
 ) {
     cx.spawn(async move |_| {
         if let Err(error) = window.await {
             tracing::error!("We couldn't open the main window: {error:#}");
-            reporter.flush();
             eprintln!(
                 "We couldn't open the main window: {error:#}. Update your graphics driver, then open rBittorrent again."
             );
+            close();
             // Quitting normally would report success to whatever started the app.
             std::process::exit(1);
         }
