@@ -6029,11 +6029,13 @@ name = "rbittorrent"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-channel",
  "cxx",
  "cxx-build",
  "dirs 6.0.0",
  "embed-resource",
  "gpui-kit",
+ "jiff 1.1.1",
  "parking_lot",
  "pkg-config",
  "rusqlite",

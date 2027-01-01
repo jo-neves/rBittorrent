@@ -2,7 +2,7 @@
 
 A desktop BitTorrent client for Linux, Windows and macOS, written in Rust with [GPUI](https://www.gpui.rs). The goal is to play videos and music while they download.
 
-**Status:** early development. Downloads work from a terminal, but not in the window yet.
+**Status:** early development. You can download and manage torrents. Playing them while they download comes later.
 
 ## Install
 
@@ -16,7 +16,38 @@ Get the latest installer from [Releases](https://github.com/jo-neves/rBittorrent
 
 The installers aren't signed yet, so your system may warn you when you open them. `SHA256SUMS` in each release lets you check your download.
 
-## Download from a terminal
+## Use
+
+Select **Add torrent**, then paste a magnet link or choose a `.torrent` file. You can pick files, priorities, a folder, a category and tags before the download starts. A magnet link doesn't include its file list, so choose its files in the **Content** tab once a peer has sent them.
+
+Select a torrent to see its details:
+
+| Tab | What it shows |
+|---|---|
+| Info | Size, progress, ratio, save folder, hash, category and tags |
+| Content | Files and folders, which to download, and their priority |
+| Settings | This torrent's category and tags |
+| Trackers | Whether each tracker works, and why not |
+| Peers | Everyone you're connected to, live |
+| Speed | Download and upload speed over the last 5 minutes |
+| Log | What happened since you opened the app |
+
+A torrent has at most one category and any number of tags. Create them in the sidebar, and select one to see only its torrents. Deleting one never removes a torrent.
+
+Settings has the download folder and the theme: Light, Dark, Grey (a softer dark), or System, which follows your system as it changes.
+
+Torrents continue where they stopped the next time you open the app. Progress is saved every 10 seconds, so a crash costs little.
+
+Private torrents only use their own trackers. Add them from a `.torrent` file: a magnet link doesn't say that its torrent is private, so rBittorrent looks for it in the public DHT until the details arrive.
+
+### Where your data is
+
+Everything except your downloads is in the `rbittorrent` folder, in `~/.local/share` on Linux, `~/Library/Application Support` on macOS and `%LOCALAPPDATA%` on Windows:
+
+- `torrents.db` has your torrents, their progress, and your settings.
+- `crashes/` has a report for each crash. rBittorrent tells you about a new one the next time it opens, and never sends it anywhere. A crash inside libtorrent leaves no report.
+
+## Use from a terminal
 
 ```sh
 rbittorrent --terminal ~/Downloads
@@ -33,13 +64,9 @@ Without a folder, downloads go to your system's downloads folder. Then type comm
 | `delete <number>` | Remove a torrent and delete its files |
 | `quit` | Save and close |
 
-Torrents continue where they stopped the next time you run this. Progress is saved every 10 seconds, so a crash costs little.
-
-Private torrents only use their own trackers. Add them from a `.torrent` file: a magnet link doesn't say that its torrent is private, so rBittorrent looks for it in the public DHT until the details arrive.
+These are the same torrents as in the window, so close one before you open the other.
 
 On Windows, the installed app has no terminal. Build from source and use `cargo run -- --terminal` instead.
-
-Torrents and their progress are stored in `rbittorrent/torrents.db`, in `~/.local/share` on Linux, `~/Library/Application Support` on macOS and `%LOCALAPPDATA%` on Windows.
 
 ## Build from source
 
@@ -73,8 +100,10 @@ Everything is one Cargo package.
 |---|---|
 | `src/libtorrent/` | Wrapper around the libtorrent C++ library. The only place for C++ and `unsafe`; it never uses the rest of the app. |
 | `src/core/` | What the app does with torrents, and the SQLite database that remembers them. No interface code. |
-| `src/app/` | The interface |
+| `src/app/` | The interface. It never waits for the disk or the network. |
 | `src/terminal.rs` | The `--terminal` commands |
+| `src/format.rs` | How sizes, speeds and states read, in the window and the terminal |
+| `assets/themes.json` | Colours of the themes |
 | `vcpkg-ports/` | Recipe that builds libtorrent 2.0 the same way on every system |
 | `scripts/` | Checks and release steps used by CI |
 

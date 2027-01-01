@@ -1,11 +1,12 @@
-//! Controls downloads with typed commands, until the main window can do it.
+//! Controls downloads with typed commands, for use without a window.
 
 use crate::{
-    core::Downloads,
-    libtorrent::{State, TorrentStatus},
+    core::{AddOptions, Downloads, Draft, Torrent},
+    format,
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
+    collections::BTreeMap,
     io::{BufRead, ErrorKind, Write},
     path::Path,
 };
@@ -71,7 +72,13 @@ fn execute(downloads: &Downloads, folder: &Path, line: &str) -> Result<String> {
                 !source.is_empty(),
                 "Add a magnet link or .torrent file, like: add film.torrent"
             );
-            let id = downloads.add(source, folder)?;
+            let options = AddOptions {
+                folder,
+                priorities: &BTreeMap::new(),
+                category: None,
+                tags: &[],
+            };
+            let id = downloads.add(&Draft::read(source)?, &options)?;
             format!("Added torrent {id}.")
         }
         "list" => list(&downloads.torrents()),
@@ -113,7 +120,7 @@ fn unquote(text: &str) -> &str {
 }
 
 /// Describes every torrent, one per line.
-fn list(torrents: &[TorrentStatus]) -> String {
+fn list(torrents: &[Torrent]) -> String {
     if torrents.is_empty() {
         return "No torrents yet. Add one with: add <magnet link or .torrent file>".to_owned();
     }
@@ -122,49 +129,24 @@ fn list(torrents: &[TorrentStatus]) -> String {
 }
 
 /// Describes one torrent on one line.
-fn describe(torrent: &TorrentStatus) -> String {
-    let name = match torrent.name.as_str() {
-        "" => "Unnamed torrent",
-        name => name,
-    };
-    // Rounds down, so that 100% always means complete. Before the size is known, it is 0.
-    let percent = (torrent.done * 100)
-        .checked_div(torrent.wanted)
-        .unwrap_or(0);
-    let state = match torrent.state {
-        _ if !torrent.error.is_empty() => format!("stopped: {}", torrent.error),
-        _ if torrent.paused => "paused".to_owned(),
-        State::FetchingDetails => "getting details".to_owned(),
-        State::Downloading => "downloading".to_owned(),
-        State::Seeding => "seeding".to_owned(),
-        _ => "checking files".to_owned(),
-    };
-    let peers = match torrent.peers {
-        1 => "1 peer".to_owned(),
-        count => format!("{count} peers"),
-    };
+fn describe(torrent: &Torrent) -> String {
+    let status = &torrent.status;
     printable(&format!(
-        "{}  {name}  {percent}%  {state}  {} down  {} up  {peers}",
-        torrent.id,
-        speed(torrent.download_rate),
-        speed(torrent.upload_rate)
+        "{}  {}  {}%  {}  {} down  {} up  {}",
+        status.id,
+        format::name(status),
+        format::percent(status.done, status.wanted),
+        format::state(status),
+        format::speed(status.download_rate),
+        format::speed(status.upload_rate),
+        format::peers(status.peers)
     ))
-}
-
-/// Formats a speed with a unit that keeps it short.
-fn speed(bytes_per_second: i32) -> String {
-    let speed = f64::from(bytes_per_second);
-    if speed < 1e6 {
-        format!("{:.1} kB/s", speed / 1e3)
-    } else {
-        format!("{:.1} MB/s", speed / 1e6)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::libtorrent::Config;
+    use crate::libtorrent::{Config, State, TorrentStatus};
     use std::time::Duration;
     use tempfile::TempDir;
 
@@ -234,7 +216,7 @@ mod tests {
 
     #[test]
     fn describes_a_torrent_on_one_line() {
-        let mut torrent = TorrentStatus {
+        let status = TorrentStatus {
             id: 3,
             name: "Some film".into(),
             state: State::Downloading,
@@ -246,16 +228,21 @@ mod tests {
             upload_rate: 900,
             peers: 1,
         };
+        let mut torrent = Torrent {
+            status,
+            category: None,
+            tags: Vec::new(),
+        };
         let line = "3  Some film  99%  downloading  1.2 MB/s down  0.9 kB/s up  1 peer";
         assert_eq!(describe(&torrent), line);
 
-        torrent.paused = true;
+        torrent.status.paused = true;
         assert!(describe(&torrent).contains("  paused  "));
-        torrent.error = "No space left on device".into();
+        torrent.status.error = "No space left on device".into();
         assert!(describe(&torrent).contains("  stopped: No space left on device  "));
 
-        torrent.name = String::new();
-        torrent.wanted = 0;
+        torrent.status.name = String::new();
+        torrent.status.wanted = 0;
         assert!(describe(&torrent).starts_with("3  Unnamed torrent  0%  "));
     }
 }

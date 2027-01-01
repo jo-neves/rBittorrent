@@ -1,58 +1,110 @@
 //! The user's torrents: what they can do with them, and what is remembered.
 
-use super::store::Store;
-use crate::libtorrent::{
-    self, Command, Config, Engine, ParsedTorrent, Problem, ProblemKind, ResumeData, State,
-    TorrentStatus, Updates,
+use super::{
+    draft::Draft,
+    history::{SpeedHistory, Speeds},
+    labels::Labels,
+    log::{self, Log, LogEntry},
+    priority::Priority,
+    settings::Settings,
+    store::{Store, StoredTorrent},
 };
-use anyhow::{Context, Result, anyhow, ensure};
+use crate::libtorrent::{
+    Command, Config, Details, Engine, File, Problem, ProblemKind, ResumeData, State, TorrentStatus,
+    Updates,
+};
+use anyhow::{Context, Result, ensure};
 use parking_lot::Mutex;
 use std::{
-    collections::BTreeMap,
-    fs::File,
-    io::Read,
-    path::{self, Path},
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
     sync::{
         Arc,
         mpsc::{Receiver, sync_channel},
     },
     thread::{self, JoinHandle},
+    time::Instant,
 };
 
 const WAITING_UPDATES: usize = 64;
-/// Far above any real `.torrent` file. Keeps a video picked by mistake from filling the memory.
-const MAX_TORRENT_FILE: u64 = 100_000_000;
 const ENGINE_STOPPED: &str =
     "The download engine has stopped. Close rBittorrent and open it again.";
 
 /// The user's torrents. Dropping this saves all progress and closes the engine.
+///
+/// Except for the methods that only return something, these wait for the disk or the engine, so the
+/// interface must call them from a background thread.
 pub struct Downloads {
-    shared: Arc<Shared>,
-    /// `None` only while closing.
-    engine: Option<Engine>,
-    recorder: Option<JoinHandle<()>>,
+    pub(super) shared: Arc<Shared>,
+    /// `None` once closed.
+    engine: Mutex<Option<Engine>>,
+    recorder: Mutex<Option<JoinHandle<()>>>,
 }
 
-/// What the recorder thread also uses.
-struct Shared {
-    store: Mutex<Store>,
+/// What `Downloads` tells its owner, from any thread.
+#[derive(Debug, PartialEq, Eq)]
+pub enum News {
+    /// Something that `Downloads` returns is different now.
+    Changed,
+    /// A message to show to the user.
+    Problem(String),
+}
+
+/// A torrent in the user's list.
+#[derive(Clone, Debug)]
+pub struct Torrent {
+    pub status: TorrentStatus,
+    pub category: Option<i64>,
+    /// Sorted by id.
+    pub tags: Vec<i64>,
+}
+
+/// How to add a torrent.
+pub struct AddOptions<'a> {
+    pub folder: &'a Path,
+    /// By the file's position in the torrent. Files that are missing here are normal.
+    pub priorities: &'a BTreeMap<i32, Priority>,
+    pub category: Option<i64>,
+    pub tags: &'a [i64],
+}
+
+/// What the recorder thread also uses. To call `on_news`, no lock may be held.
+pub(super) struct Shared {
+    pub(super) store: Mutex<Store>,
     /// Decides which torrents exist: late news about any other torrent is ignored.
-    torrents: Mutex<BTreeMap<i64, TorrentStatus>>,
+    pub(super) torrents: Mutex<BTreeMap<i64, Entry>>,
+    pub(super) labels: Mutex<Labels>,
+    settings: Mutex<Settings>,
+    on_news: Box<dyn Fn(News) + Send + Sync>,
+}
+
+/// A torrent and what happened to it since the app started.
+pub(super) struct Entry {
+    pub(super) torrent: Torrent,
+    speeds: SpeedHistory,
+    log: Log,
+    watched: bool,
+    /// Only for watched torrents.
+    details: Option<Arc<Details>>,
 }
 
 impl Downloads {
-    /// Opens the database and continues its torrents. `on_problem` gets messages to show to the
-    /// user, from another thread.
+    /// Opens the database and continues its torrents. `on_news` is called from other threads.
     pub fn start(
         database: &Path,
         config: &Config,
-        on_problem: impl Fn(String) + Send + 'static,
+        on_news: impl Fn(News) + Send + Sync + 'static,
     ) -> Result<Self> {
         let store = Store::open(database)?;
         let saved = store.torrents()?;
+        let labels = store.labels()?;
+        let settings = Settings::load(&store)?;
         let shared = Arc::new(Shared {
             store: Mutex::new(store),
             torrents: Mutex::new(BTreeMap::new()),
+            labels: Mutex::new(labels),
+            settings: Mutex::new(settings),
+            on_news: Box::new(on_news),
         });
 
         let (sender, updates) = sync_channel(WAITING_UPDATES);
@@ -60,24 +112,58 @@ impl Downloads {
             Engine::start(config, sender).context("We couldn't start the download engine")?;
         let recorder = {
             let shared = Arc::clone(&shared);
-            thread::spawn(move || shared.record(&updates, on_problem))
+            thread::spawn(move || shared.record(&updates))
         };
         let downloads = Self {
             shared,
-            engine: Some(engine),
-            recorder: Some(recorder),
+            engine: Mutex::new(Some(engine)),
+            recorder: Mutex::new(Some(recorder)),
         };
         for torrent in saved {
-            downloads.open(torrent.id, torrent.name, torrent.resume_data)?;
+            downloads.open(torrent, Log::default())?;
         }
         Ok(downloads)
     }
 
-    /// Adds a magnet link or the path of a `.torrent` file, and starts downloading into `folder`.
-    pub fn add(&self, source: &str, folder: &Path) -> Result<i64> {
-        let torrent = parse(source, folder)?;
-        let id = self.shared.store.lock().insert(&torrent)?;
-        self.open(id, torrent.name, torrent.resume_data)?;
+    /// Saves all progress and stops. Afterwards, nothing can be changed anymore.
+    pub fn close(&self) {
+        // The engine sends its last progress while it closes, and the recorder saves it.
+        let engine = self.engine.lock().take();
+        drop(engine);
+        let recorder = self.recorder.lock().take();
+        if let Some(recorder) = recorder {
+            // A panic has already been printed, and there is nothing left to save.
+            let _ = recorder.join();
+        }
+    }
+
+    /// Adds a torrent and starts it. Returns its id.
+    pub fn add(&self, draft: &Draft, options: &AddOptions) -> Result<i64> {
+        let torrent = draft.parse(options.folder, options.priorities)?;
+        let mut tags = options.tags.to_vec();
+        tags.sort_unstable();
+        let id = self
+            .shared
+            .store
+            .lock()
+            .insert(&torrent, options.category, &tags)?;
+        let stored = StoredTorrent {
+            id,
+            name: torrent.name,
+            resume_data: torrent.resume_data,
+            category: options.category,
+            tags,
+        };
+        // Before the engine gets the torrent, so that this is always the first entry.
+        let mut log = Log::default();
+        log.add("Added".to_owned());
+        if let Err(error) = self.open(stored, log) {
+            // Otherwise, adding it again would be refused.
+            self.shared.torrents.lock().remove(&id);
+            self.shared.store.lock().remove(id)?;
+            return Err(error);
+        }
+        self.shared.changed();
         Ok(id)
     }
 
@@ -98,13 +184,84 @@ impl Downloads {
         self.check_exists(id)?;
         // First, so that a crash right after this can't bring the torrent back.
         self.shared.store.lock().remove(id)?;
-        self.shared.torrents.lock().remove(&id);
-        self.send(Command::Remove { id, delete_files })
+        let removed = self.shared.torrents.lock().remove(&id);
+        self.shared.changed();
+        self.send(Command::Remove {
+            id,
+            name: removed.map_or_else(String::new, |entry| entry.torrent.status.name),
+            delete_files,
+        })
+    }
+
+    /// Sets the priority of a torrent's files, by their position in the torrent.
+    pub fn set_file_priority(&self, id: i64, files: Vec<i32>, priority: Priority) -> Result<()> {
+        self.check_exists(id)?;
+        // The engine confirms this within a second. Until then, show what the user chose.
+        if let Some(entry) = self.shared.torrents.lock().get_mut(&id)
+            && let Some(details) = &mut entry.details
+        {
+            prioritize(&mut Arc::make_mut(details).files, &files, priority);
+        }
+        self.shared.changed();
+        self.send(Command::SetFilePriority {
+            id,
+            files,
+            priority: priority.level(),
+        })
+    }
+
+    /// Fetches the details of exactly these torrents from now on.
+    pub fn watch(&self, ids: Vec<i64>) -> Result<()> {
+        for (id, entry) in self.shared.torrents.lock().iter_mut() {
+            entry.watched = ids.contains(id);
+            if !entry.watched {
+                entry.details = None;
+            }
+        }
+        self.send(Command::Watch(ids))
+    }
+
+    /// Saves the settings and applies them.
+    pub fn save_settings(&self, settings: Settings) -> Result<()> {
+        settings.save(&mut self.shared.store.lock())?;
+        *self.shared.settings.lock() = settings;
+        self.shared.changed();
+        Ok(())
+    }
+
+    /// Returns the current settings.
+    pub fn settings(&self) -> Settings {
+        self.shared.settings.lock().clone()
     }
 
     /// Returns every torrent, oldest first.
-    pub fn torrents(&self) -> Vec<TorrentStatus> {
-        self.shared.torrents.lock().values().cloned().collect()
+    pub fn torrents(&self) -> Vec<Torrent> {
+        let torrents = self.shared.torrents.lock();
+        torrents
+            .values()
+            .map(|entry| entry.torrent.clone())
+            .collect()
+    }
+
+    /// Returns a watched torrent's details, once the engine has sent them.
+    pub fn details(&self, id: i64) -> Option<Arc<Details>> {
+        self.shared.torrents.lock().get(&id)?.details.clone()
+    }
+
+    /// Returns a torrent's log since the app started, oldest entry first.
+    pub fn log(&self, id: i64) -> Vec<Arc<LogEntry>> {
+        let torrents = self.shared.torrents.lock();
+        torrents
+            .get(&id)
+            .map_or_else(Vec::new, |entry| entry.log.entries())
+    }
+
+    /// Returns a torrent's speeds in each of the last `SPEED_SECONDS`, oldest first.
+    pub fn speeds(&self, id: i64) -> Vec<Speeds> {
+        let torrents = self.shared.torrents.lock();
+        torrents
+            .get(&id)
+            .map_or_else(Vec::new, |entry| entry.speeds.per_second(Instant::now()))
     }
 
     #[cfg(test)]
@@ -116,8 +273,15 @@ impl Downloads {
             .collect()
     }
 
-    /// Hands a saved torrent to the engine.
-    fn open(&self, id: i64, name: String, resume_data: Vec<u8>) -> Result<()> {
+    /// Hands a saved torrent to the engine. `log` is what already happened to it.
+    fn open(&self, torrent: StoredTorrent, log: Log) -> Result<()> {
+        let StoredTorrent {
+            id,
+            name,
+            resume_data,
+            category,
+            tags,
+        } = torrent;
         // The engine replaces this with the real status within a second.
         let status = TorrentStatus {
             id,
@@ -131,7 +295,18 @@ impl Downloads {
             upload_rate: 0,
             peers: 0,
         };
-        self.shared.torrents.lock().insert(id, status);
+        let entry = Entry {
+            torrent: Torrent {
+                status,
+                category,
+                tags,
+            },
+            speeds: SpeedHistory::default(),
+            log,
+            watched: false,
+            details: None,
+        };
+        self.shared.torrents.lock().insert(id, entry);
         self.send(Command::Add {
             id,
             name,
@@ -140,7 +315,7 @@ impl Downloads {
     }
 
     /// Fails if the torrent was removed or never existed.
-    fn check_exists(&self, id: i64) -> Result<()> {
+    pub(super) fn check_exists(&self, id: i64) -> Result<()> {
         let exists = self.shared.torrents.lock().contains_key(&id);
         ensure!(exists, "There's no torrent {id}.");
         Ok(())
@@ -150,6 +325,7 @@ impl Downloads {
     fn send(&self, command: Command) -> Result<()> {
         let sent = self
             .engine
+            .lock()
             .as_ref()
             .is_some_and(|engine| engine.send(command));
         ensure!(sent, "{ENGINE_STOPPED}");
@@ -159,87 +335,86 @@ impl Downloads {
 
 impl Drop for Downloads {
     fn drop(&mut self) {
-        // The engine sends its last progress while it closes, and the recorder saves it.
-        drop(self.engine.take());
-        if let Some(recorder) = self.recorder.take() {
-            // A panic has already been printed, and there is nothing left to save.
-            let _ = recorder.join();
-        }
+        self.close();
     }
 }
 
 impl Shared {
+    /// Tells the owner to read everything again.
+    pub(super) fn changed(&self) {
+        (self.on_news)(News::Changed);
+    }
+
+    /// Adds a line to a torrent's log.
+    fn log(&self, id: i64, text: String) {
+        if let Some(entry) = self.torrents.lock().get_mut(&id) {
+            entry.log.add(text);
+        }
+    }
+
     /// Keeps the database and the list of torrents up to date until the engine closes.
-    fn record(&self, updates: &Receiver<Updates>, on_problem: impl Fn(String)) {
+    fn record(&self, updates: &Receiver<Updates>) {
         // libtorrent reports each change once, so progress that couldn't be saved is kept here.
         let mut unsaved = BTreeMap::new();
-        for update in updates {
-            {
-                let mut torrents = self.torrents.lock();
-                for status in update.statuses {
-                    if let Some(torrent) = torrents.get_mut(&status.id) {
-                        *torrent = status;
-                    }
-                }
+        for mut update in updates {
+            let resume_data = std::mem::take(&mut update.resume_data);
+            let problems = std::mem::take(&mut update.problems);
+            self.apply(update);
+            if !resume_data.is_empty() {
+                unsaved.extend(resume_data.into_iter().map(|data| (data.id, data)));
+                self.save(&mut unsaved);
             }
-            if !update.resume_data.is_empty() {
-                unsaved.extend(update.resume_data.into_iter().map(|data| (data.id, data)));
-                self.save(&mut unsaved, &on_problem);
+            for problem in &problems {
+                let message = describe(problem);
+                self.log(problem.id, message.clone());
+                (self.on_news)(News::Problem(message));
             }
-            for problem in &update.problems {
-                on_problem(describe(problem));
-            }
+            self.changed();
         }
         if !unsaved.is_empty() {
-            self.save(&mut unsaved, &on_problem);
+            self.save(&mut unsaved);
+        }
+    }
+
+    /// Applies what is only kept in memory.
+    fn apply(&self, update: Updates) {
+        let now = Instant::now();
+        let mut torrents = self.torrents.lock();
+        for status in update.statuses {
+            if let Some(entry) = torrents.get_mut(&status.id) {
+                let speeds = Speeds {
+                    download: status.download_rate,
+                    upload: status.upload_rate,
+                };
+                entry.speeds.record(now, speeds);
+                entry.torrent.status = status;
+            }
+        }
+        for event in &update.events {
+            if let Some(entry) = torrents.get_mut(&event.id) {
+                entry.log.add(log::describe(event));
+            }
+        }
+        for details in update.details {
+            if let Some(entry) = torrents.get_mut(&details.id)
+                && entry.watched
+            {
+                entry.details = Some(Arc::new(details));
+            }
         }
     }
 
     /// Saves and clears `unsaved`, or keeps it for the next try if that fails.
-    fn save(&self, unsaved: &mut BTreeMap<i64, ResumeData>, on_problem: &impl Fn(String)) {
-        // A separate statement, so that the database isn't locked while `on_problem` runs.
+    fn save(&self, unsaved: &mut BTreeMap<i64, ResumeData>) {
+        // A separate statement, so that the database isn't locked while `on_news` runs.
         let result = self.store.lock().save(unsaved.values());
         match result {
             Ok(()) => unsaved.clear(),
-            Err(error) => on_problem(format!(
+            Err(error) => (self.on_news)(News::Problem(format!(
                 "We couldn't save your progress: {error:#}. Check that your disk isn't full."
-            )),
+            ))),
         }
     }
-}
-
-/// Reads a magnet link or `.torrent` file that the user picked.
-fn parse(source: &str, folder: &Path) -> Result<ParsedTorrent> {
-    // libtorrent would read a relative folder from wherever the app is started next time.
-    let folder = path::absolute(folder).context("We couldn't find the download folder")?;
-    let folder = folder.to_str().ok_or_else(|| {
-        anyhow!("We can't use this download folder, because its name isn't valid text. Choose another one.")
-    })?;
-    if source
-        .get(..7)
-        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("magnet:"))
-    {
-        return libtorrent::parse_magnet_link(source, folder)
-            .context("This magnet link isn't valid. Copy the whole link and try again");
-    }
-    let file = read_torrent_file(source)?;
-    libtorrent::parse_torrent_file(&file, folder)
-        .context("This isn't a valid .torrent file. Try downloading it again")
-}
-
-/// Reads a file, unless it is too big to be a `.torrent` file.
-fn read_torrent_file(path: &str) -> Result<Vec<u8>> {
-    let could_not_open = || format!("We couldn't open {path}");
-    let mut reader = File::open(path)
-        .with_context(could_not_open)?
-        .take(MAX_TORRENT_FILE);
-    let mut file = Vec::new();
-    reader.read_to_end(&mut file).with_context(could_not_open)?;
-    ensure!(
-        reader.limit() > 0,
-        "{path} is too big to be a .torrent file. Choose another file."
-    );
-    Ok(file)
 }
 
 /// Explains a problem to the user.
@@ -248,6 +423,7 @@ fn describe(problem: &Problem) -> String {
         kind,
         subject,
         reason,
+        ..
     } = problem;
     // A magnet link doesn't have to include a name.
     let subject = match subject.as_str() {
@@ -261,6 +437,9 @@ fn describe(problem: &Problem) -> String {
         ProblemKind::Save => format!(
             "We couldn't save the progress of {subject}: {reason}. Pause and resume it to try again."
         ),
+        ProblemKind::SetPriority => format!(
+            "We couldn't change the file priorities of {subject}: {reason}. Check that your disk isn't full, then try again."
+        ),
         ProblemKind::DeleteFiles => {
             format!("We couldn't delete the files of {subject}: {reason}. Delete them yourself.")
         }
@@ -271,14 +450,28 @@ fn describe(problem: &Problem) -> String {
     }
 }
 
+/// Sets the priority of the files whose positions in the torrent are in `chosen`.
+fn prioritize(files: &mut [File], chosen: &[i32], priority: Priority) {
+    // A set, because a torrent can have many thousands of files.
+    let chosen: BTreeSet<_> = chosen.iter().collect();
+    for file in files {
+        if chosen.contains(&file.info.index) {
+            file.priority = priority.level();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::libtorrent::{ParsedTorrent, TorrentFile};
+    use std::time::Duration;
     use tempfile::TempDir;
 
     #[test]
     fn names_torrents_without_a_name_in_problems() {
         let message = describe(&Problem {
+            id: 1,
             kind: ProblemKind::Add,
             subject: String::new(),
             reason: "broken".into(),
@@ -287,36 +480,34 @@ mod tests {
     }
 
     #[test]
-    fn refuses_files_that_are_too_big() {
-        let folder = TempDir::new().unwrap();
-        let path = folder.path().join("video.mkv");
-        File::create(&path)
-            .unwrap()
-            .set_len(MAX_TORRENT_FILE)
-            .unwrap();
-
-        let error = read_torrent_file(path.to_str().unwrap()).unwrap_err();
-
-        assert!(error.to_string().contains("too big"), "{error}");
-    }
-
-    #[test]
     fn saves_progress_later_if_the_database_refuses_it() {
         let folder = TempDir::new().unwrap();
-        let store = Store::open(&folder.path().join("torrents.db")).unwrap();
-        let id = store
-            .insert(&ParsedTorrent {
-                name: "film".into(),
-                info_hash_v1: vec![1; 20],
-                info_hash_v2: Vec::new(),
-                resume_data: vec![1],
-            })
-            .unwrap();
-        store.set_read_only(true);
-        let shared = Shared {
-            store: Mutex::new(store),
-            torrents: Mutex::new(BTreeMap::new()),
+        let mut store = Store::open(&folder.path().join("torrents.db")).unwrap();
+        let torrent = ParsedTorrent {
+            name: "film".into(),
+            info_hash_v1: vec![1; 20],
+            info_hash_v2: Vec::new(),
+            resume_data: vec![1],
+            files: Vec::new(),
         };
+        let id = store.insert(&torrent, None, &[]).unwrap();
+        store.set_read_only(true);
+        let (news, received) = std::sync::mpsc::channel();
+        let shared = Arc::new_cyclic(|shared: &std::sync::Weak<Shared>| {
+            let shared = shared.clone();
+            Shared {
+                store: Mutex::new(store),
+                torrents: Mutex::new(BTreeMap::new()),
+                labels: Mutex::new(Labels::default()),
+                settings: Mutex::new(Settings::initial()),
+                on_news: Box::new(move |item| {
+                    // Also proves that the database isn't locked here.
+                    let shared = shared.upgrade().unwrap();
+                    shared.store.try_lock().unwrap().set_read_only(false);
+                    news.send(item).unwrap();
+                }),
+            }
+        });
         let (sender, updates) = sync_channel(1);
         let progress = ResumeData {
             id,
@@ -333,17 +524,49 @@ mod tests {
             .unwrap();
         drop(sender);
 
-        let problems = Mutex::new(Vec::new());
-        shared.record(&updates, |problem| {
-            problems.lock().push(problem);
-            // Also proves that the database isn't locked here.
-            shared.store.try_lock().unwrap().set_read_only(false);
-        });
+        shared.record(&updates);
 
-        let problems = problems.into_inner();
-        assert_eq!(problems.len(), 1, "{problems:?}");
-        assert!(problems[0].starts_with("We couldn't save your progress"));
+        let problems: Vec<_> = received
+            .try_iter()
+            .filter(|news| *news != News::Changed)
+            .collect();
+        assert!(
+            matches!(&problems[..], [News::Problem(text)] if text.starts_with("We couldn't save your progress")),
+            "{problems:?}"
+        );
         let saved = shared.store.lock().torrents().unwrap();
         assert_eq!(saved[0].resume_data, [2]);
+    }
+
+    #[test]
+    fn prioritizes_very_many_files_quickly() {
+        const FILES: i32 = 50_000;
+        let mut files: Vec<_> = (0..FILES)
+            .map(|index| File {
+                info: TorrentFile {
+                    index,
+                    path: String::new(),
+                    size: 0,
+                },
+                done: 0,
+                priority: Priority::Normal.level(),
+            })
+            .collect();
+        let even: Vec<_> = (0..FILES).step_by(2).collect();
+
+        let start = Instant::now();
+        prioritize(&mut files, &even, Priority::Skip);
+        let elapsed = start.elapsed();
+
+        for file in files {
+            let expected = if file.info.index % 2 == 0 {
+                Priority::Skip
+            } else {
+                Priority::Normal
+            };
+            assert_eq!(file.priority, expected.level(), "file {}", file.info.index);
+        }
+        // Searching a list for every file takes far longer. The interface would wait for it.
+        assert!(elapsed < Duration::from_secs(1), "took {elapsed:?}");
     }
 }

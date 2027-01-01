@@ -1,17 +1,21 @@
 //! Transfers between real clients over loopback, with a small tracker to introduce them.
 
-mod support;
+pub mod support;
 
-use super::{Downloads, store::Store};
-use crate::libtorrent::{ParsedTorrent, State, TorrentStatus, parse_torrent_file};
+use super::{
+    AddOptions, Downloads, Draft, LabelKind, News, Priority, Settings, Theme, store::Store,
+};
+use crate::libtorrent::{ParsedTorrent, State, TorrentStatus, TrackerState, parse_torrent_file};
+use anyhow::Result;
 use parking_lot::Mutex;
 use std::{
+    collections::BTreeMap,
     fs,
     net::UdpSocket,
     path::{Path, PathBuf},
     process::{Child, Stdio},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use support::{PIECE_SIZE, Torrent, Tracker, config, content, wait_for};
 use tempfile::TempDir;
@@ -29,8 +33,8 @@ impl Client {
     fn open(root: &Path) -> Self {
         let folder = root.join("files");
         fs::create_dir_all(&folder).unwrap();
-        let downloads = Downloads::start(&root.join("torrents.db"), &config(), |problem| {
-            panic!("unexpected problem: {problem}")
+        let downloads = Downloads::start(&root.join("torrents.db"), &config(), |news| {
+            assert_eq!(news, News::Changed, "unexpected problem");
         })
         .unwrap();
         Self { downloads, folder }
@@ -45,18 +49,46 @@ impl Client {
         client
     }
 
+    /// Like `seed`, for a torrent from `Torrent::folder`.
+    fn seed_folder(root: &Path, torrent: &Torrent, data: &[u8], tracker: &Tracker) -> Self {
+        let client = Self::open(root);
+        let folder = client.folder.join(&torrent.name);
+        fs::create_dir(&folder).unwrap();
+        for (file, piece) in data.chunks(PIECE_SIZE).enumerate() {
+            fs::write(folder.join(file.to_string()), piece).unwrap();
+        }
+        client.add(torrent);
+        wait_for("the seeder to announce itself", || tracker.peers() > 0);
+        client
+    }
+
+    /// Waits for the engine's file list and returns the priorities in it.
+    fn priorities(&self, id: i64) -> Vec<Priority> {
+        self.downloads.watch(Vec::new()).unwrap();
+        self.downloads.watch(vec![id]).unwrap();
+        wait_for("the file list", || {
+            self.downloads
+                .details(id)
+                .is_some_and(|details| !details.files.is_empty())
+        });
+        let details = self.downloads.details(id).unwrap();
+        details
+            .files
+            .iter()
+            .map(|file| Priority::from_level(file.priority))
+            .collect()
+    }
+
     fn add(&self, torrent: &Torrent) -> i64 {
         let file = self.folder.join("added.torrent");
         fs::write(&file, &torrent.file).unwrap();
-        self.downloads
-            .add(file.to_str().unwrap(), &self.folder)
-            .unwrap()
+        add(&self.downloads, file.to_str().unwrap(), &self.folder).unwrap()
     }
 
     fn only(&self) -> TorrentStatus {
         let mut torrents = self.downloads.torrents();
         assert_eq!(torrents.len(), 1);
-        torrents.remove(0)
+        torrents.remove(0).status
     }
 
     fn wait_until_complete(&self) {
@@ -66,6 +98,17 @@ impl Client {
     fn downloaded(&self, torrent: &Torrent) -> Vec<u8> {
         fs::read(self.folder.join(&torrent.name)).unwrap()
     }
+}
+
+/// Adds a torrent without choosing anything.
+fn add(downloads: &Downloads, source: &str, folder: &Path) -> Result<i64> {
+    let options = AddOptions {
+        folder,
+        priorities: &BTreeMap::new(),
+        category: None,
+        tags: &[],
+    };
+    downloads.add(&Draft::read(source)?, &options)
 }
 
 #[test]
@@ -107,10 +150,12 @@ fn downloads_a_magnet_link_and_keeps_it_after_a_restart() {
     let _seeder = Client::seed(seeder.path(), &torrent, &data, &tracker);
 
     let client = Client::open(leecher.path());
-    client
-        .downloads
-        .add(&torrent.magnet(&tracker.url()), &client.folder)
-        .unwrap();
+    add(
+        &client.downloads,
+        &torrent.magnet(&tracker.url()),
+        &client.folder,
+    )
+    .unwrap();
     client.wait_until_complete();
     assert_eq!(client.downloaded(&torrent), data);
 
@@ -126,17 +171,11 @@ fn downloads_only_the_files_a_magnet_link_selects() {
     let tracker = Tracker::start();
     let data = content(3);
     let torrent = Torrent::folder("season", &data, &tracker.url());
-    let source = Client::open(seeder.path());
-    fs::create_dir(source.folder.join("season")).unwrap();
-    for (file, piece) in data.chunks(PIECE_SIZE).enumerate() {
-        fs::write(source.folder.join(format!("season/{file}")), piece).unwrap();
-    }
-    source.add(&torrent);
-    wait_for("the seeder to announce itself", || tracker.peers() > 0);
+    let _seeder = Client::seed_folder(seeder.path(), &torrent, &data, &tracker);
 
     let client = Client::open(leecher.path());
     let link = torrent.magnet(&tracker.url()) + "&so=0";
-    client.downloads.add(&link, &client.folder).unwrap();
+    add(&client.downloads, &link, &client.folder).unwrap();
     client.wait_until_complete();
 
     assert_eq!(client.only().wanted, i64::try_from(PIECE_SIZE).unwrap());
@@ -153,7 +192,8 @@ fn downloads_again_after_a_restart_if_it_could_not_write() {
     let _seeder = Client::seed(seeder.path(), &torrent, &data, &tracker);
 
     // libtorrent saves this mode after a full disk.
-    let mut parsed = parse_torrent_file(&torrent.file, leecher.path().to_str().unwrap()).unwrap();
+    let mut parsed =
+        parse_torrent_file(&torrent.file, leecher.path().to_str().unwrap(), &[]).unwrap();
     let mode = b"11:upload_modei0e";
     let start = parsed
         .resume_data
@@ -161,8 +201,8 @@ fn downloads_again_after_a_restart_if_it_could_not_write() {
         .position(|bytes| bytes == mode)
         .unwrap();
     parsed.resume_data[start + mode.len() - 2] = b'1';
-    let store = Store::open(&leecher.path().join("torrents.db")).unwrap();
-    store.insert(&parsed).unwrap();
+    let mut store = Store::open(&leecher.path().join("torrents.db")).unwrap();
+    store.insert(&parsed, None, &[]).unwrap();
     drop(store);
 
     let client = Client::open(leecher.path());
@@ -220,12 +260,255 @@ fn removing_keeps_the_files_unless_asked() {
     wait_for("the files to go", || !file.exists());
 }
 
+#[test]
+fn shows_peers_as_they_join_and_leave() {
+    let (half, leecher) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let tracker = Tracker::start();
+    let data = content(PIECES);
+    let torrent = Torrent::new("shown.bin", &data, &tracker.url(), false);
+    // Two complete clients would hang up on each other, so this one only has half.
+    let mut first_half = data.clone();
+    first_half[data.len() / 2..].fill(0);
+    let seeder = Client::seed(half.path(), &torrent, &first_half, &tracker);
+
+    let client = Client::open(leecher.path());
+    let id = client.add(&torrent);
+    client.downloads.watch(vec![id]).unwrap();
+    let details = || client.downloads.details(id);
+    wait_for("the peer's progress", || {
+        details().is_some_and(
+            |details| matches!(&details.peers[..], [peer] if (peer.progress - 0.5).abs() < 0.01),
+        )
+    });
+    wait_for("the engine to count the peer", || client.only().peers == 1);
+
+    let shown = details().unwrap();
+    assert!(shown.peers[0].address.starts_with("127.0.0.1:"));
+    assert!(shown.peers[0].client.contains("libtorrent"), "{shown:?}");
+    assert_eq!(shown.info_hash_v1, torrent.info_hash);
+    assert_eq!(shown.size, i64::try_from(data.len()).unwrap());
+    assert_eq!(shown.files[0].info.path, "shown.bin");
+    assert_eq!(Path::new(&shown.folder), client.folder);
+    assert_eq!(shown.trackers[0].url, tracker.url());
+    assert_eq!(shown.trackers[0].state, TrackerState::Working);
+
+    drop(seeder);
+    wait_for("the peer to leave", || {
+        details().is_some_and(|details| details.peers.is_empty())
+    });
+}
+
+#[test]
+fn fetches_details_only_for_watched_torrents() {
+    let root = TempDir::new().unwrap();
+    let client = Client::open(root.path());
+    let tracker = "http://127.0.0.1:1/announce";
+    let watched = client.add(&Torrent::new("a.bin", &content(1), tracker, false));
+    let other = client.add(&Torrent::new("b.bin", &content(2), tracker, false));
+
+    client.downloads.watch(vec![watched]).unwrap();
+    wait_for("the details", || {
+        client.downloads.details(watched).is_some()
+    });
+    assert!(client.downloads.details(other).is_none());
+
+    client.downloads.watch(vec![other]).unwrap();
+    assert!(client.downloads.details(watched).is_none());
+    wait_for("the details", || client.downloads.details(other).is_some());
+    assert!(client.downloads.details(watched).is_none());
+}
+
+#[test]
+fn reports_a_tracker_that_fails() {
+    let root = TempDir::new().unwrap();
+    let client = Client::open(root.path());
+    let tracker = "http://127.0.0.1:1/announce";
+    let id = client.add(&Torrent::new("a.bin", &content(1), tracker, false));
+    client.downloads.watch(vec![id]).unwrap();
+
+    wait_for("the tracker to fail", || {
+        client.downloads.details(id).is_some_and(|details| {
+            let tracker = &details.trackers[0];
+            tracker.state == TrackerState::Failed && !tracker.message.is_empty()
+        })
+    });
+
+    let log = client.downloads.log(id);
+    assert_eq!(log[0].text, "Added");
+    let expected = format!("Tracker {tracker} didn't respond");
+    assert!(
+        log.iter().any(|entry| entry.text.starts_with(&expected)),
+        "{log:?}"
+    );
+}
+
+#[test]
+fn logs_that_a_torrent_was_added_before_anything_else() {
+    const TORRENTS: usize = 50;
+    let root = TempDir::new().unwrap();
+    let client = Client::open(root.path());
+    let tracker = "http://127.0.0.1:1/announce";
+    let data = content(1);
+
+    std::thread::scope(|scope| {
+        let adding = scope.spawn(|| {
+            for number in 0..TORRENTS {
+                client.add(&Torrent::new(&number.to_string(), &data, tracker, false));
+            }
+        });
+        // Looks all the time, to catch a torrent that is in the list before its first entry.
+        while !adding.is_finished() {
+            for torrent in client.downloads.torrents() {
+                let log = client.downloads.log(torrent.status.id);
+                assert_eq!(log.first().map(|entry| &*entry.text), Some("Added"));
+            }
+        }
+    });
+
+    assert_eq!(client.downloads.torrents().len(), TORRENTS);
+}
+
+#[test]
+fn keeps_file_priorities_after_a_restart() {
+    let (seeder, leecher) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let tracker = Tracker::start();
+    let data = content(3);
+    let torrent = Torrent::folder("season", &data, &tracker.url());
+    let _seeder = Client::seed_folder(seeder.path(), &torrent, &data, &tracker);
+
+    let client = Client::open(leecher.path());
+    let source = client.folder.join("added.torrent");
+    fs::write(&source, &torrent.file).unwrap();
+    let draft = Draft::read(source.to_str().unwrap()).unwrap();
+    let paths: Vec<_> = draft
+        .files()
+        .unwrap()
+        .iter()
+        .map(|file| file.path.as_str())
+        .collect();
+    assert_eq!(paths, ["season/0", "season/1", "season/2"]);
+    let options = AddOptions {
+        folder: &client.folder,
+        priorities: &BTreeMap::from([(0, Priority::Skip), (1, Priority::High)]),
+        category: None,
+        tags: &[],
+    };
+    let id = client.downloads.add(&draft, &options).unwrap();
+    client.wait_until_complete();
+    assert!(!client.folder.join("season/0").exists());
+    assert_eq!(
+        client.priorities(id),
+        [Priority::Skip, Priority::High, Priority::Normal]
+    );
+
+    let set = |files, priority| client.downloads.set_file_priority(id, files, priority);
+    set(vec![1, 2], Priority::Skip).unwrap();
+    set(vec![0], Priority::Low).unwrap();
+    drop(client);
+
+    let client = Client::open(leecher.path());
+    assert_eq!(
+        client.priorities(id),
+        [Priority::Low, Priority::Skip, Priority::Skip]
+    );
+    // Complete clients hang up on each other, so only the restart connects them again quickly.
+    wait_for("the first file", || {
+        fs::read(client.folder.join("season/0")).is_ok_and(|file| file == data[..PIECE_SIZE])
+    });
+}
+
+#[test]
+fn keeps_labels_and_settings_after_a_restart() {
+    let root = TempDir::new().unwrap();
+    let client = Client::open(root.path());
+    let downloads = &client.downloads;
+    let films = downloads
+        .create_label(LabelKind::Category, " Films ")
+        .unwrap();
+    let series = downloads
+        .create_label(LabelKind::Category, "Series")
+        .unwrap();
+    let new = downloads.create_label(LabelKind::Tag, "new").unwrap();
+    let tracker = "http://127.0.0.1:1/announce";
+    let id = client.add(&Torrent::new("a.bin", &content(1), tracker, false));
+    downloads.set_category(id, Some(films)).unwrap();
+    downloads.set_category(id, Some(series)).unwrap();
+    downloads.set_tag(id, new, true).unwrap();
+    downloads
+        .rename_label(LabelKind::Tag, new, "Newest")
+        .unwrap();
+    let settings = Settings {
+        theme: Theme::Grey,
+        folder: root.path().join("elsewhere"),
+    };
+    downloads.save_settings(settings.clone()).unwrap();
+    let labels = downloads.labels();
+    drop(client);
+
+    let client = Client::open(root.path());
+    let downloads = &client.downloads;
+    assert_eq!(downloads.settings(), settings);
+    assert_eq!(downloads.labels(), labels);
+    assert_eq!(labels.name(LabelKind::Category, films), Some("Films"));
+    assert_eq!(labels.name(LabelKind::Tag, new), Some("Newest"));
+    let torrent = &downloads.torrents()[0];
+    assert_eq!(
+        (torrent.category, &torrent.tags[..]),
+        (Some(series), &[new][..])
+    );
+
+    downloads.delete_label(LabelKind::Category, series).unwrap();
+    downloads.delete_label(LabelKind::Tag, new).unwrap();
+    let torrent = &downloads.torrents()[0];
+    assert_eq!((torrent.category, torrent.tags.len()), (None, 0));
+}
+
+#[test]
+fn refuses_a_label_without_a_name() {
+    let root = TempDir::new().unwrap();
+    let client = Client::open(root.path());
+
+    let error = client
+        .downloads
+        .create_label(LabelKind::Tag, "  ")
+        .unwrap_err();
+
+    assert_eq!(error.to_string(), "Enter a name for the tag.");
+}
+
+#[test]
+fn changes_nothing_after_closing() {
+    let root = TempDir::new().unwrap();
+    let client = Client::open(root.path());
+    let tracker = "http://127.0.0.1:1/announce";
+    let id = client.add(&Torrent::new("a.bin", &content(1), tracker, false));
+
+    client.downloads.close();
+    client.downloads.close();
+
+    let error = client.downloads.pause(id).unwrap_err().to_string();
+    assert!(
+        error.starts_with("The download engine has stopped"),
+        "{error}"
+    );
+
+    // A torrent that couldn't be added doesn't stay in the list.
+    let source = root.path().join("late.torrent");
+    let late = Torrent::new("late.bin", &content(2), tracker, false);
+    fs::write(&source, &late.file).unwrap();
+    add(&client.downloads, source.to_str().unwrap(), root.path()).unwrap_err();
+    assert_eq!(client.only().id, id);
+    assert_eq!(client.downloads.saved_resume_data().len(), 1);
+}
+
 /// Opens a client and collects the problems it reports.
 fn open_with_problems(root: &Path) -> (Downloads, Arc<Mutex<Vec<String>>>) {
     let problems = Arc::new(Mutex::new(Vec::new()));
     let reported = Arc::clone(&problems);
-    let downloads = Downloads::start(&root.join("torrents.db"), &config(), move |problem| {
-        reported.lock().push(problem);
+    let downloads = Downloads::start(&root.join("torrents.db"), &config(), move |news| {
+        if let News::Problem(problem) = news {
+            reported.lock().push(problem);
+        }
     })
     .unwrap();
     (downloads, problems)
@@ -238,9 +521,7 @@ fn deletes_a_magnet_link_without_details_quietly() {
     let torrent = Torrent::new("unknown.bin", &content(1), tracker, false);
     let (downloads, problems) = open_with_problems(root.path());
 
-    let id = downloads
-        .add(&torrent.magnet(tracker), root.path())
-        .unwrap();
+    let id = add(&downloads, &torrent.magnet(tracker), root.path()).unwrap();
     downloads.remove(id, true).unwrap();
     drop(downloads);
 
@@ -257,11 +538,9 @@ fn reports_files_it_cannot_delete_while_closing() {
     fs::write(&source, &torrent.file).unwrap();
     fs::write(&file, &data).unwrap();
     let (downloads, problems) = open_with_problems(root.path());
-    let id = downloads
-        .add(source.to_str().unwrap(), root.path())
-        .unwrap();
+    let id = add(&downloads, source.to_str().unwrap(), root.path()).unwrap();
     wait_for("the check", || {
-        downloads.torrents()[0].state == State::Seeding
+        downloads.torrents()[0].status.state == State::Seeding
     });
 
     // A folder with something in it can't be deleted like a file.
@@ -280,16 +559,61 @@ fn reports_files_it_cannot_delete_while_closing() {
 }
 
 #[test]
+fn reports_priorities_it_cannot_set_and_closes_quickly() {
+    let root = TempDir::new().unwrap();
+    let data = content(2);
+    let torrent = Torrent::folder("season", &data, "http://127.0.0.1:1/announce");
+    let source = root.path().join("added.torrent");
+    fs::write(&source, &torrent.file).unwrap();
+    let folder = root.path().join("season");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("1"), &data[PIECE_SIZE..]).unwrap();
+    let (downloads, problems) = open_with_problems(root.path());
+    let options = AddOptions {
+        folder: root.path(),
+        priorities: &BTreeMap::from([(0, Priority::Skip)]),
+        category: None,
+        tags: &[],
+    };
+    let draft = Draft::read(source.to_str().unwrap()).unwrap();
+    let id = downloads.add(&draft, &options).unwrap();
+    wait_for("the check", || {
+        downloads.torrents()[0].status.state == State::Seeding
+    });
+
+    // A folder can't be opened as the file that the torrent needs now.
+    fs::create_dir(folder.join("0")).unwrap();
+    downloads
+        .set_file_priority(id, vec![0], Priority::Normal)
+        .unwrap();
+    wait_for("the problem", || !problems.lock().is_empty());
+    assert!(
+        problems.lock()[0].starts_with("We couldn't change the file priorities of season"),
+        "{problems:?}"
+    );
+
+    // Closing would wait 10 seconds for an answer that never comes.
+    let start = Instant::now();
+    drop(downloads);
+    assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
 fn shows_why_a_saved_torrent_cannot_start() {
     let root = TempDir::new().unwrap();
-    let store = Store::open(&root.path().join("torrents.db")).unwrap();
+    let mut store = Store::open(&root.path().join("torrents.db")).unwrap();
     store
-        .insert(&ParsedTorrent {
-            name: "damaged".into(),
-            info_hash_v1: vec![1; 20],
-            info_hash_v2: Vec::new(),
-            resume_data: b"damaged".to_vec(),
-        })
+        .insert(
+            &ParsedTorrent {
+                name: "damaged".into(),
+                info_hash_v1: vec![1; 20],
+                info_hash_v2: Vec::new(),
+                resume_data: b"damaged".to_vec(),
+                files: Vec::new(),
+            },
+            None,
+            &[],
+        )
         .unwrap();
     drop(store);
 
@@ -297,7 +621,19 @@ fn shows_why_a_saved_torrent_cannot_start() {
     wait_for("the problem", || !problems.lock().is_empty());
 
     assert!(problems.lock()[0].starts_with("We couldn't start damaged"));
-    assert_ne!(downloads.torrents()[0].error, "");
+    let status = downloads.torrents().remove(0).status;
+    assert_ne!(status.error, "");
+
+    // Resuming can't help, so it explains the problem again.
+    downloads.resume(status.id).unwrap();
+    wait_for("the same problem", || problems.lock().len() == 2);
+    let repeated = problems.lock().clone();
+    assert_eq!(repeated[0], repeated[1]);
+
+    // The engine doesn't know where its files are, so the user has to delete them.
+    downloads.remove(status.id, true).unwrap();
+    wait_for("the last problem", || problems.lock().len() == 3);
+    assert!(problems.lock()[2].starts_with("We couldn't delete the files of damaged"));
 }
 
 #[test]
@@ -308,10 +644,7 @@ fn refuses_the_same_torrent_twice() {
     let client = Client::open(root.path());
     client.add(&torrent);
 
-    let error = client
-        .downloads
-        .add(&torrent.magnet(tracker), &client.folder)
-        .unwrap_err();
+    let error = add(&client.downloads, &torrent.magnet(tracker), &client.folder).unwrap_err();
 
     assert_eq!(error.to_string(), "You already added this torrent.");
     assert_eq!(client.downloads.torrents().len(), 1);
@@ -329,7 +662,7 @@ fn explains_what_it_cannot_add() {
         ("magnet:?dn=nothing", "This magnet link isn't valid"),
         ("missing.torrent", "We couldn't open missing.torrent"),
     ] {
-        let error = client.downloads.add(source, &client.folder).unwrap_err();
+        let error = add(&client.downloads, source, &client.folder).unwrap_err();
         let message = format!("{error:#}");
         assert!(message.starts_with(start), "{message}");
     }
@@ -369,7 +702,7 @@ fn keeps_private_torrents_out_of_the_dht() {
     for torrent in [&private, &public] {
         let file = root.path().join(&torrent.name).with_extension("torrent");
         fs::write(&file, &torrent.file).unwrap();
-        downloads.add(file.to_str().unwrap(), root.path()).unwrap();
+        add(&downloads, file.to_str().unwrap(), root.path()).unwrap();
     }
 
     let mut packet = [0; 2048];
@@ -459,10 +792,7 @@ fn client_to_kill() {
     };
     let client = Client::open(&root);
     let source = root.join("source.torrent");
-    client
-        .downloads
-        .add(source.to_str().unwrap(), &client.folder)
-        .unwrap();
+    add(&client.downloads, source.to_str().unwrap(), &client.folder).unwrap();
 
     // Resume data holds one byte per piece: 1 if we have it, 0 if not.
     let mut half = format!("6:pieces{PIECES}:").into_bytes();

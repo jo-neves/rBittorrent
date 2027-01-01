@@ -6,6 +6,7 @@ use super::{
 };
 use cxx::UniquePtr;
 use std::{
+    collections::BTreeMap,
     sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -42,8 +43,19 @@ pub enum Command {
     Resume(i64),
     Remove {
         id: i64,
+        /// Names the torrent if its files can't be deleted.
+        name: String,
         delete_files: bool,
     },
+    SetFilePriority {
+        id: i64,
+        /// Positions in the torrent.
+        files: Vec<i32>,
+        /// As in `File`.
+        priority: u8,
+    },
+    /// Sends the details of exactly these torrents from now on, about once per second.
+    Watch(Vec<i64>),
 }
 
 /// A running libtorrent session. Dropping it saves all progress and waits for the session to close.
@@ -68,6 +80,8 @@ impl Engine {
             session,
             updates,
             save_interval: config.save_interval,
+            watched: Vec::new(),
+            refused: BTreeMap::new(),
         };
         Ok(Self {
             commands: Some(commands),
@@ -98,6 +112,9 @@ struct Worker {
     session: UniquePtr<ffi::Session>,
     updates: SyncSender<Updates>,
     save_interval: Duration,
+    watched: Vec<i64>,
+    /// The name of each torrent that libtorrent refused, and why.
+    refused: BTreeMap<i64, (String, String)>,
 }
 
 /// Why the worker should stop.
@@ -118,7 +135,7 @@ impl Worker {
     fn run(mut self, commands: &Receiver<Command>) {
         if let Err(Stop::Failed(error)) = self.work(commands) {
             // If nobody reads the updates, nobody can be told.
-            let _ = self.report(ProblemKind::Engine, String::new(), &error);
+            let _ = self.report(0, ProblemKind::Engine, String::new(), error.what());
         }
     }
 
@@ -134,6 +151,7 @@ impl Worker {
             }
             if last_status.elapsed() >= STATUS_INTERVAL {
                 self.session.pin_mut().request_statuses()?;
+                self.send_details()?;
                 last_status = Instant::now();
             }
             if last_save.elapsed() >= self.save_interval {
@@ -158,8 +176,39 @@ impl Worker {
                 }
             }
             Command::Pause(id) => session.pause(id)?,
-            Command::Resume(id) => session.resume(id)?,
-            Command::Remove { id, delete_files } => session.remove(id, delete_files)?,
+            Command::Resume(id) => {
+                session.resume(id)?;
+                // Without this, resuming a refused torrent would do nothing and say nothing.
+                if let Some((name, reason)) = self.refused.get(&id) {
+                    self.report(id, ProblemKind::Add, name.clone(), reason)?;
+                }
+            }
+            Command::Remove {
+                id,
+                name,
+                delete_files,
+            } => {
+                let existed = session.remove(id, delete_files)?;
+                self.refused.remove(&id);
+                if delete_files && !existed {
+                    self.report(
+                        0,
+                        ProblemKind::DeleteFiles,
+                        name,
+                        "the torrent never started",
+                    )?;
+                }
+            }
+            Command::SetFilePriority {
+                id,
+                files,
+                priority,
+            } => session.set_file_priority(id, &files, priority)?,
+            Command::Watch(ids) => {
+                self.watched = ids;
+                // Right away, because the user just asked to see them.
+                self.send_details()?;
+            }
         }
         Ok(())
     }
@@ -182,14 +231,29 @@ impl Worker {
         if updates.statuses.is_empty()
             && updates.resume_data.is_empty()
             && updates.problems.is_empty()
+            && updates.events.is_empty()
         {
             return Ok(());
         }
         self.updates.send(updates).map_err(|_| Stop::Unread)
     }
 
+    /// Sends the details of the watched torrents, if there are any.
+    fn send_details(&self) -> Result<(), Stop> {
+        if self.watched.is_empty() {
+            return Ok(());
+        }
+        let updates = Updates {
+            details: self.session.details(&self.watched)?,
+            ..Updates::default()
+        };
+        self.updates.send(updates).map_err(|_| Stop::Unread)
+    }
+
     /// Reports a torrent that libtorrent refused. It has no status of its own, so this sends one.
-    fn report_not_added(&self, id: i64, name: String, error: &Error) -> Result<(), Stop> {
+    fn report_not_added(&mut self, id: i64, name: String, error: &Error) -> Result<(), Stop> {
+        let refused = (name.clone(), error.what().to_owned());
+        self.refused.insert(id, refused);
         let status = TorrentStatus {
             id,
             name: name.clone(),
@@ -207,15 +271,22 @@ impl Worker {
             ..Updates::default()
         };
         self.updates.send(updates).map_err(|_| Stop::Unread)?;
-        self.report(ProblemKind::Add, name, error)
+        self.report(id, ProblemKind::Add, name, error.what())
     }
 
-    /// Reports a problem that libtorrent threw as an error.
-    fn report(&self, kind: ProblemKind, subject: String, error: &Error) -> Result<(), Stop> {
+    /// Reports a problem that libtorrent doesn't report by itself.
+    fn report(
+        &self,
+        id: i64,
+        kind: ProblemKind,
+        subject: String,
+        reason: &str,
+    ) -> Result<(), Stop> {
         let problem = Problem {
+            id,
             kind,
             subject,
-            reason: error.what().to_owned(),
+            reason: reason.to_owned(),
         };
         let updates = Updates {
             problems: vec![problem],

@@ -1,0 +1,83 @@
+{
+  "name": "rBittorrent",
+  "themes": [
+    {
+      "name": "rBittorrent Light",
+      "mode": "light",
+      "colors": {
+        "primary.foreground": "#fafafa",
+        "muted.foreground": "#595959",
+        "table.head.foreground": "#595959",
+        "danger.background": "#c81e1e",
+        "button.danger.foreground": "#a11616",
+        "chart.1": "#257de0",
+        "chart.2": "#f47230",
+        "progress.bar.background": "#257de0"
+      }
+    },
+    {
+      "name": "rBittorrent Dark",
+      "mode": "dark",
+      "colors": {
+        "primary.foreground": "#171717",
+        "table.head.foreground": "#a3a3a3",
+        "chart.1": "#338ced",
+        "chart.2": "#e76624",
+        "progress.bar.background": "#338ced"
+      }
+    },
+    {
+      "name": "rBittorrent Grey",
+      "mode": "dark",
+      "colors": {
+        "primary.foreground": "#171717",
+        "background": "#3a3a3c",
+        "foreground": "#f2f2f3",
+        "border": "#545457",
+        "window.border": "#545457",
+        "accent.background": "#4a4a4d",
+        "accent.foreground": "#f2f2f3",
+        "muted.background": "#4a4a4d",
+        "muted.foreground": "#c4c4c8",
+        "popover.background": "#424245",
+        "popover.foreground": "#f2f2f3",
+        "secondary.background": "#4e4e52",
+        "secondary.hover.background": "#58585c",
+        "secondary.active.background": "#626267",
+        "secondary.foreground": "#f2f2f3",
+        "input.border": "#6c6c71",
+        "list.background": "#3a3a3c",
+        "list.even.background": "#3e3e41",
+        "list.head.background": "#424245",
+        "list.hover.background": "#454548",
+        "sidebar.background": "#333335",
+        "sidebar.accent.background": "#4a4a4d",
+        "sidebar.accent.foreground": "#f2f2f3",
+        "sidebar.border": "#545457",
+        "sidebar.foreground": "#f2f2f3",
+        "switch.background": "#6c6c71",
+        "tab.active.background": "#3a3a3c",
+        "tab.active.foreground": "#ffffff",
+        "tab.foreground": "#dcdcdf",
+        "tab_bar.background": "#333335",
+        "tab_bar.segmented.background": "#333335",
+        "table.background": "#3a3a3c",
+        "table.even.background": "#3e3e41",
+        "table.head.background": "#424245",
+        "table.head.foreground": "#c4c4c8",
+        "table.hover.background": "#454548",
+        "table.row.border": "#545457",
+        "title_bar.background": "#333335",
+        "title_bar.border": "#545457",
+        "danger.background": "#fca5a5",
+        "button.danger.foreground": "#fecaca",
+        "chart.1": "#338ced",
+        "chart.2": "#e76624",
+        "chart.grid": "#545457",
+        "progress.bar.background": "#519ced",
+        "scrollbar.thumb.background": "#7c7c82",
+        "scrollbar.thumb.hover.background": "#919197"
+      }
+    }
+  ]
+}
