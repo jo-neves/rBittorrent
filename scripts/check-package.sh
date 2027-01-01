@@ -24,8 +24,7 @@ case "$(uname -s)" in
     ;;
   Darwin)
     mount=$(mktemp -d)
-    # The image shows the licence and waits for an answer before it mounts.
-    PAGER=cat hdiutil attach -quiet -nobrowse -mountpoint "$mount" dist/*.dmg <<< Y
+    hdiutil attach -nobrowse -mountpoint "$mount" dist/*.dmg
     trap 'hdiutil detach -quiet "$mount"' EXIT
     check "$mount"/*.app/Contents/MacOS/rbittorrent
     ;;

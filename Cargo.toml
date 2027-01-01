@@ -47,7 +47,9 @@ publisher = "jo-neves"
 authors = ["jo-neves"]
 # cargo-packager only takes names from its own list. This one maps to "Network" on Linux.
 category = "Entertainment"
-license-file = "LICENSE"
+# Shipped as a file. `license-file` would make installers ask people to accept it, and the AGPL
+# doesn't require that to run the app.
+resources = ["LICENSE"]
 icons = ["assets/icon.png", "assets/icon.ico"]
 out-dir = "dist"
 
