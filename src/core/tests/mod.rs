@@ -2,16 +2,18 @@
 
 mod support;
 
-use super::Downloads;
-use crate::libtorrent::{State, TorrentStatus};
+use super::{Downloads, store::Store};
+use crate::libtorrent::{ParsedTorrent, State, TorrentStatus, parse_torrent_file};
+use parking_lot::Mutex;
 use std::{
     fs,
     net::UdpSocket,
     path::{Path, PathBuf},
     process::{Child, Stdio},
+    sync::Arc,
     time::Duration,
 };
-use support::{Torrent, Tracker, config, content, wait_for};
+use support::{PIECE_SIZE, Torrent, Tracker, config, content, wait_for};
 use tempfile::TempDir;
 
 const PIECES: usize = 16;
@@ -119,6 +121,55 @@ fn downloads_a_magnet_link_and_keeps_it_after_a_restart() {
 }
 
 #[test]
+fn downloads_only_the_files_a_magnet_link_selects() {
+    let (seeder, leecher) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let tracker = Tracker::start();
+    let data = content(3);
+    let torrent = Torrent::folder("season", &data, &tracker.url());
+    let source = Client::open(seeder.path());
+    fs::create_dir(source.folder.join("season")).unwrap();
+    for (file, piece) in data.chunks(PIECE_SIZE).enumerate() {
+        fs::write(source.folder.join(format!("season/{file}")), piece).unwrap();
+    }
+    source.add(&torrent);
+    wait_for("the seeder to announce itself", || tracker.peers() > 0);
+
+    let client = Client::open(leecher.path());
+    let link = torrent.magnet(&tracker.url()) + "&so=0";
+    client.downloads.add(&link, &client.folder).unwrap();
+    client.wait_until_complete();
+
+    assert_eq!(client.only().wanted, i64::try_from(PIECE_SIZE).unwrap());
+    let first = fs::read(client.folder.join("season/0")).unwrap();
+    assert_eq!(first, data[..PIECE_SIZE]);
+}
+
+#[test]
+fn downloads_again_after_a_restart_if_it_could_not_write() {
+    let (seeder, leecher) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let tracker = Tracker::start();
+    let data = content(PIECES);
+    let torrent = Torrent::new("full.bin", &data, &tracker.url(), false);
+    let _seeder = Client::seed(seeder.path(), &torrent, &data, &tracker);
+
+    // libtorrent saves this mode after a full disk.
+    let mut parsed = parse_torrent_file(&torrent.file, leecher.path().to_str().unwrap()).unwrap();
+    let mode = b"11:upload_modei0e";
+    let start = parsed
+        .resume_data
+        .windows(mode.len())
+        .position(|bytes| bytes == mode)
+        .unwrap();
+    parsed.resume_data[start + mode.len() - 2] = b'1';
+    let store = Store::open(&leecher.path().join("torrents.db")).unwrap();
+    store.insert(&parsed).unwrap();
+    drop(store);
+
+    let client = Client::open(leecher.path());
+    client.wait_until_complete();
+}
+
+#[test]
 fn stays_paused_after_a_restart_until_resumed() {
     let (seeder, leecher) = (TempDir::new().unwrap(), TempDir::new().unwrap());
     let tracker = Tracker::start();
@@ -167,6 +218,86 @@ fn removing_keeps_the_files_unless_asked() {
     client.wait_until_complete();
     client.downloads.remove(id, true).unwrap();
     wait_for("the files to go", || !file.exists());
+}
+
+/// Opens a client and collects the problems it reports.
+fn open_with_problems(root: &Path) -> (Downloads, Arc<Mutex<Vec<String>>>) {
+    let problems = Arc::new(Mutex::new(Vec::new()));
+    let reported = Arc::clone(&problems);
+    let downloads = Downloads::start(&root.join("torrents.db"), &config(), move |problem| {
+        reported.lock().push(problem);
+    })
+    .unwrap();
+    (downloads, problems)
+}
+
+#[test]
+fn deletes_a_magnet_link_without_details_quietly() {
+    let root = TempDir::new().unwrap();
+    let tracker = "http://127.0.0.1:1/announce";
+    let torrent = Torrent::new("unknown.bin", &content(1), tracker, false);
+    let (downloads, problems) = open_with_problems(root.path());
+
+    let id = downloads
+        .add(&torrent.magnet(tracker), root.path())
+        .unwrap();
+    downloads.remove(id, true).unwrap();
+    drop(downloads);
+
+    assert_eq!(*problems.lock(), [""; 0]);
+}
+
+#[test]
+fn reports_files_it_cannot_delete_while_closing() {
+    let root = TempDir::new().unwrap();
+    let data = content(1);
+    let torrent = Torrent::new("stuck.bin", &data, "http://127.0.0.1:1/announce", false);
+    let source = root.path().join("added.torrent");
+    let file = root.path().join(&torrent.name);
+    fs::write(&source, &torrent.file).unwrap();
+    fs::write(&file, &data).unwrap();
+    let (downloads, problems) = open_with_problems(root.path());
+    let id = downloads
+        .add(source.to_str().unwrap(), root.path())
+        .unwrap();
+    wait_for("the check", || {
+        downloads.torrents()[0].state == State::Seeding
+    });
+
+    // A folder with something in it can't be deleted like a file.
+    fs::remove_file(&file).unwrap();
+    fs::create_dir(&file).unwrap();
+    fs::write(file.join("other"), "").unwrap();
+    downloads.remove(id, true).unwrap();
+    drop(downloads);
+
+    let problems = problems.lock();
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        problems[0].starts_with("We couldn't delete the files of stuck.bin"),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn shows_why_a_saved_torrent_cannot_start() {
+    let root = TempDir::new().unwrap();
+    let store = Store::open(&root.path().join("torrents.db")).unwrap();
+    store
+        .insert(&ParsedTorrent {
+            name: "damaged".into(),
+            info_hash_v1: vec![1; 20],
+            info_hash_v2: Vec::new(),
+            resume_data: b"damaged".to_vec(),
+        })
+        .unwrap();
+    drop(store);
+
+    let (downloads, problems) = open_with_problems(root.path());
+    wait_for("the problem", || !problems.lock().is_empty());
+
+    assert!(problems.lock()[0].starts_with("We couldn't start damaged"));
+    assert_ne!(downloads.torrents()[0].error, "");
 }
 
 #[test]

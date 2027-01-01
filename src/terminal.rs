@@ -4,9 +4,9 @@ use crate::{
     core::Downloads,
     libtorrent::{State, TorrentStatus},
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use std::{
-    io::{BufRead, Write},
+    io::{BufRead, ErrorKind, Write},
     path::Path,
 };
 
@@ -28,7 +28,16 @@ pub fn run(
 ) -> Result<()> {
     writeln!(output, "{HELP}\n\nDownloads go to {}.", folder.display())?;
     for line in input.lines() {
-        let line = line?;
+        let line = match line {
+            Err(error) if error.kind() == ErrorKind::InvalidData => {
+                writeln!(
+                    output,
+                    "We can't read this line, because it isn't valid text. If it names a file, rename the file and try again."
+                )?;
+                continue;
+            }
+            line => line?,
+        };
         let line = line.trim();
         if line == "quit" {
             break;
@@ -38,7 +47,7 @@ pub fn run(
         }
         match execute(downloads, folder, line) {
             Ok(answer) => writeln!(output, "{answer}")?,
-            Err(error) => writeln!(output, "{error:#}")?,
+            Err(error) => writeln!(output, "{}", printable(&format!("{error:#}")))?,
         }
     }
     writeln!(output, "Saving your progress\u{2026}")?;
@@ -57,7 +66,12 @@ fn execute(downloads: &Downloads, folder: &Path, line: &str) -> Result<String> {
     Ok(match command {
         "help" => HELP.to_owned(),
         "add" => {
-            let id = downloads.add(unquote(argument.trim()), folder)?;
+            let source = unquote(argument.trim());
+            ensure!(
+                !source.is_empty(),
+                "Add a magnet link or .torrent file, like: add film.torrent"
+            );
+            let id = downloads.add(source, folder)?;
             format!("Added torrent {id}.")
         }
         "list" => list(&downloads.torrents()),
@@ -85,6 +99,11 @@ fn execute(downloads: &Downloads, folder: &Path, line: &str) -> Result<String> {
     })
 }
 
+/// Replaces control characters. Names come from strangers, and could send commands to the terminal.
+pub fn printable(text: &str) -> String {
+    text.replace(char::is_control, "\u{FFFD}")
+}
+
 /// Removes the quotes that terminals put around a dropped file.
 fn unquote(text: &str) -> &str {
     ['"', '\'']
@@ -93,6 +112,7 @@ fn unquote(text: &str) -> &str {
         .unwrap_or(text)
 }
 
+/// Describes every torrent, one per line.
 fn list(torrents: &[TorrentStatus]) -> String {
     if torrents.is_empty() {
         return "No torrents yet. Add one with: add <magnet link or .torrent file>".to_owned();
@@ -101,6 +121,7 @@ fn list(torrents: &[TorrentStatus]) -> String {
     lines.join("\n")
 }
 
+/// Describes one torrent on one line.
 fn describe(torrent: &TorrentStatus) -> String {
     let name = match torrent.name.as_str() {
         "" => "Unnamed torrent",
@@ -122,14 +143,15 @@ fn describe(torrent: &TorrentStatus) -> String {
         1 => "1 peer".to_owned(),
         count => format!("{count} peers"),
     };
-    format!(
+    printable(&format!(
         "{}  {name}  {percent}%  {state}  {} down  {} up  {peers}",
         torrent.id,
         speed(torrent.download_rate),
         speed(torrent.upload_rate)
-    )
+    ))
 }
 
+/// Formats a speed with a unit that keeps it short.
 fn speed(bytes_per_second: i32) -> String {
     let speed = f64::from(bytes_per_second);
     if speed < 1e6 {
@@ -149,7 +171,7 @@ mod tests {
     const MAGNET: &str =
         "magnet:?xt=urn:btih:abababababababababababababababababababab&dn=Some%20film";
 
-    fn session(root: &TempDir, commands: &str) -> String {
+    fn session(root: &TempDir, commands: impl AsRef<[u8]>) -> String {
         let config = Config {
             listen: "127.0.0.1:0".into(),
             dht_nodes: String::new(),
@@ -159,14 +181,14 @@ mod tests {
         let downloads =
             Downloads::start(&root.path().join("torrents.db"), &config, |_| {}).unwrap();
         let mut output = Vec::new();
-        run(&downloads, root.path(), commands.as_bytes(), &mut output).unwrap();
+        run(&downloads, root.path(), commands.as_ref(), &mut output).unwrap();
         String::from_utf8(output).unwrap()
     }
 
     #[test]
     fn manages_torrents_by_number() {
         let root = TempDir::new().unwrap();
-        let output = session(&root, &format!("add \"{MAGNET}\"\nlist\npause 1\n"));
+        let output = session(&root, format!("add \"{MAGNET}\"\nlist\npause 1\n"));
         assert!(output.contains("Added torrent 1."), "{output}");
         assert!(output.contains("Some film"), "{output}");
         assert!(output.contains("Paused torrent 1."), "{output}");
@@ -187,6 +209,27 @@ mod tests {
         assert!(output.contains("There's no torrent 4."), "{output}");
         // Nothing runs after `quit`.
         assert!(!output.contains("No torrents yet."), "{output}");
+    }
+
+    #[test]
+    fn goes_on_after_a_line_that_is_not_text() {
+        let root = TempDir::new().unwrap();
+        let output = session(&root, b"add \xff.torrent\nadd\nlist\n");
+        assert!(output.contains("it isn't valid text"), "{output}");
+        assert!(
+            output.contains("Add a magnet link or .torrent file, like:"),
+            "{output}"
+        );
+        assert!(output.contains("No torrents yet."), "{output}");
+    }
+
+    #[test]
+    fn hides_control_characters_in_names() {
+        let root = TempDir::new().unwrap();
+        let link = MAGNET.replace("Some%20film", "a%1b%5d0%3bb%0ac");
+        let output = session(&root, format!("add {link}\nlist\n"));
+        assert!(output.contains("a\u{FFFD}]0;b\u{FFFD}c"), "{output}");
+        assert!(!output.contains('\u{1b}'), "{output}");
     }
 
     #[test]

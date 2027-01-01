@@ -42,7 +42,7 @@ pub fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
     }
 }
 
-/// A single-file torrent, built here so that libtorrent doesn't check its own work.
+/// A torrent, built here so that libtorrent doesn't check its own work.
 pub struct Torrent {
     pub name: String,
     pub file: Vec<u8>,
@@ -50,14 +50,31 @@ pub struct Torrent {
 }
 
 impl Torrent {
+    /// A single file.
     pub fn new(name: &str, data: &[u8], tracker: &str, private: bool) -> Self {
+        let length = format!("6:lengthi{}e", data.len());
+        Self::build(name, &length, data, tracker, private)
+    }
+
+    /// A folder with files of one piece each, called `0`, `1` and so on.
+    pub fn folder(name: &str, data: &[u8], tracker: &str) -> Self {
+        let mut files = String::new();
+        for file in 0..data.len() / PIECE_SIZE {
+            let file = file.to_string();
+            let length = file.len();
+            write!(files, "d6:lengthi{PIECE_SIZE}e4:pathl{length}:{file}ee").unwrap();
+        }
+        Self::build(name, &format!("5:filesl{files}e"), data, tracker, false)
+    }
+
+    /// `content` is the part of the info dictionary that says which files there are.
+    fn build(name: &str, content: &str, data: &[u8], tracker: &str, private: bool) -> Self {
         let hashes: Vec<u8> = data
             .chunks(PIECE_SIZE)
             .flat_map(|piece| Sha1::digest(piece).to_vec())
             .collect();
         let mut info = format!(
-            "d6:lengthi{}e4:name{}:{name}12:piece lengthi{PIECE_SIZE}e6:pieces{}:",
-            data.len(),
+            "d{content}4:name{}:{name}12:piece lengthi{PIECE_SIZE}e6:pieces{}:",
             name.len(),
             hashes.len()
         )

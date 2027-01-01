@@ -63,6 +63,9 @@ mod ffi {
         id: i64,
         /// A magnet link can learn or change its name after it was added.
         name: String,
+        /// Like in `ParsedTorrent`. A magnet link can learn its second hash after it was added.
+        info_hash_v1: Vec<u8>,
+        info_hash_v2: Vec<u8>,
         data: Vec<u8>,
     }
 
@@ -114,8 +117,8 @@ mod ffi {
         fn request_statuses(self: Pin<&mut Session>) -> Result<()>;
         /// Asks for the resume data of every torrent that changed.
         fn request_changed_resume_data(self: Pin<&mut Session>) -> Result<()>;
-        /// Counts the torrents whose resume data was asked for and hasn't arrived.
-        fn pending_resume_data(&self) -> usize;
+        /// Counts the requests for resume data or to delete files that haven't been answered.
+        fn pending_requests(&self) -> usize;
         /// Stops all transfers without marking the torrents as paused.
         fn suspend(self: Pin<&mut Session>) -> Result<()>;
         /// Returns what arrived since the last call, without waiting.

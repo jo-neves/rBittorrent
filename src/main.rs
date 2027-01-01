@@ -18,9 +18,12 @@ use std::{
 fn main() -> ExitCode {
     let versions = versions(&libtorrent::libtorrent_version());
     // `args` would panic on a file name that is not valid Unicode.
+    if std::env::args_os().skip(1).any(|arg| arg == "--version") {
+        println!("{versions}");
+        return ExitCode::SUCCESS;
+    }
     let mut args = std::env::args_os().skip(1);
     match args.next() {
-        Some(arg) if arg == "--version" => println!("{versions}"),
         Some(arg) if arg == "--terminal" => {
             if let Err(error) = run_terminal(args.next().map(PathBuf::from)) {
                 eprintln!("{error:#}");
@@ -53,7 +56,9 @@ fn open_downloads(database: &Path) -> Result<core::Downloads> {
         use_local_network: true,
         save_interval: Duration::from_secs(10),
     };
-    core::Downloads::start(database, &config, |problem| eprintln!("{problem}"))
+    core::Downloads::start(database, &config, |problem| {
+        eprintln!("{}", terminal::printable(&problem));
+    })
 }
 
 /// Names the app and engine versions, for bug reports and `--version`.

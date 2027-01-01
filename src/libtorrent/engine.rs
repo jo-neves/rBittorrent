@@ -2,7 +2,7 @@
 
 use super::{
     Error,
-    ffi::{self, Problem, ProblemKind, SessionOptions, Updates},
+    ffi::{self, Problem, ProblemKind, SessionOptions, State, TorrentStatus, Updates},
 };
 use cxx::UniquePtr;
 use std::{
@@ -18,6 +18,7 @@ const STATUS_INTERVAL: Duration = Duration::from_secs(1);
 const SAVE_DEADLINE: Duration = Duration::from_secs(10);
 const WAITING_COMMANDS: usize = 64;
 
+/// How a session connects and saves.
 pub struct Config {
     /// Addresses and ports for incoming connections, such as `0.0.0.0:6881,[::]:6881`.
     pub listen: String,
@@ -29,6 +30,7 @@ pub struct Config {
     pub save_interval: Duration,
 }
 
+/// What the app can ask the engine to do.
 pub enum Command {
     Add {
         id: i64,
@@ -112,6 +114,7 @@ impl From<Error> for Stop {
 }
 
 impl Worker {
+    /// Works until the engine is dropped, and reports the error if libtorrent fails.
     fn run(mut self, commands: &Receiver<Command>) {
         if let Err(Stop::Failed(error)) = self.work(commands) {
             // If nobody reads the updates, nobody can be told.
@@ -119,6 +122,7 @@ impl Worker {
         }
     }
 
+    /// Applies commands and passes on news until nobody can send commands.
     fn work(&mut self, commands: &Receiver<Command>) -> Result<(), Stop> {
         let mut last_status = Instant::now();
         let mut last_save = Instant::now();
@@ -140,6 +144,7 @@ impl Worker {
         }
     }
 
+    /// Runs one command.
     fn apply(&mut self, command: Command) -> Result<(), Stop> {
         let session = self.session.pin_mut();
         match command {
@@ -149,7 +154,7 @@ impl Worker {
                 resume_data,
             } => {
                 if let Err(error) = session.add(id, &resume_data) {
-                    self.report(ProblemKind::Add, name, &error)?;
+                    self.report_not_added(id, name, &error)?;
                 }
             }
             Command::Pause(id) => session.pause(id)?,
@@ -159,18 +164,19 @@ impl Worker {
         Ok(())
     }
 
-    /// Stops all transfers and waits until their progress is saved.
+    /// Stops all transfers and waits until their progress is saved and removed files are deleted.
     fn close(&mut self) -> Result<(), Stop> {
         self.session.pin_mut().suspend()?;
         self.session.pin_mut().request_changed_resume_data()?;
         let deadline = Instant::now() + SAVE_DEADLINE;
-        while self.session.pending_resume_data() > 0 && Instant::now() < deadline {
+        while self.session.pending_requests() > 0 && Instant::now() < deadline {
             self.forward()?;
             thread::sleep(Duration::from_millis(10));
         }
         Ok(())
     }
 
+    /// Passes on what libtorrent reported since the last time, if anything.
     fn forward(&mut self) -> Result<(), Stop> {
         let updates = self.session.pin_mut().take_updates()?;
         if updates.statuses.is_empty()
@@ -182,6 +188,29 @@ impl Worker {
         self.updates.send(updates).map_err(|_| Stop::Unread)
     }
 
+    /// Reports a torrent that libtorrent refused. It has no status of its own, so this sends one.
+    fn report_not_added(&self, id: i64, name: String, error: &Error) -> Result<(), Stop> {
+        let status = TorrentStatus {
+            id,
+            name: name.clone(),
+            state: State::Checking,
+            paused: false,
+            error: error.what().to_owned(),
+            done: 0,
+            wanted: 0,
+            download_rate: 0,
+            upload_rate: 0,
+            peers: 0,
+        };
+        let updates = Updates {
+            statuses: vec![status],
+            ..Updates::default()
+        };
+        self.updates.send(updates).map_err(|_| Stop::Unread)?;
+        self.report(ProblemKind::Add, name, error)
+    }
+
+    /// Reports a problem that libtorrent threw as an error.
     fn report(&self, kind: ProblemKind, subject: String, error: &Error) -> Result<(), Stop> {
         let problem = Problem {
             kind,

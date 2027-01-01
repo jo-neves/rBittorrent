@@ -64,6 +64,7 @@ impl Store {
         Ok(connection)
     }
 
+    /// Creates the table in a new database, and refuses one from a later version.
     fn create_schema(&mut self) -> Result<()> {
         let transaction = self.connection.transaction()?;
         let version: i64 =
@@ -82,7 +83,6 @@ impl Store {
 
     /// Saves a new torrent and returns its id. Ids are never used again.
     pub fn insert(&self, torrent: &ParsedTorrent) -> Result<i64> {
-        let hash = |bytes: &[u8]| (!bytes.is_empty()).then(|| bytes.to_vec());
         self.connection
             .execute(
                 "INSERT INTO torrents (guid, name, info_hash_v1, info_hash_v2, resume_data)
@@ -120,18 +120,39 @@ impl Store {
     }
 
     /// Saves the progress of several torrents. Skips the ones that were removed meanwhile.
-    pub fn save(&mut self, resume_data: &[ResumeData]) -> Result<()> {
+    pub fn save<'a>(
+        &mut self,
+        resume_data: impl IntoIterator<Item = &'a ResumeData>,
+    ) -> Result<()> {
         // One transaction, because each one waits for the disk.
         let transaction = self.connection.transaction()?;
         {
             let mut update = transaction
                 .prepare_cached("UPDATE torrents SET name = ?2, resume_data = ?3 WHERE id = ?1")?;
+            // Another torrent can already have the new hash. That must not stop progress from being saved.
+            let mut update_hashes = transaction.prepare_cached(
+                "UPDATE OR IGNORE torrents SET info_hash_v1 = ?2, info_hash_v2 = ?3
+                 WHERE id = ?1 AND (info_hash_v1 IS NOT ?2 OR info_hash_v2 IS NOT ?3)",
+            )?;
             for torrent in resume_data {
                 update.execute(params![torrent.id, torrent.name, torrent.data])?;
+                update_hashes.execute(params![
+                    torrent.id,
+                    hash(&torrent.info_hash_v1),
+                    hash(&torrent.info_hash_v2)
+                ])?;
             }
         }
         transaction.commit()?;
         Ok(())
+    }
+
+    /// Makes every change fail, like a full disk does.
+    #[cfg(test)]
+    pub fn set_read_only(&self, read_only: bool) {
+        self.connection
+            .pragma_update(None, "query_only", read_only)
+            .unwrap();
     }
 
     /// Forgets a torrent.
@@ -141,6 +162,11 @@ impl Store {
             .context("We couldn't remove the torrent")?;
         Ok(())
     }
+}
+
+/// Turns a missing hash into `NULL`, so that it isn't compared with other missing ones.
+fn hash(bytes: &[u8]) -> Option<&[u8]> {
+    (!bytes.is_empty()).then_some(bytes)
 }
 
 #[cfg(test)]
@@ -161,6 +187,8 @@ mod tests {
         ResumeData {
             id,
             name: name.into(),
+            info_hash_v1: vec![1; 20],
+            info_hash_v2: vec![2; 32],
             data: data.into(),
         }
     }
@@ -202,6 +230,30 @@ mod tests {
             let error = store.insert(&same).unwrap_err();
             assert_eq!(error.to_string(), "You already added this torrent.");
         }
+    }
+
+    #[test]
+    fn learns_the_second_hash_of_a_magnet_link() {
+        let folder = TempDir::new().unwrap();
+        let mut store = open(&folder);
+        let id = store.insert(&torrent("link", &[1; 20], &[])).unwrap();
+        store.save(&[progress(id, "both", &[5])]).unwrap();
+
+        let error = store.insert(&torrent("v2", &[], &[2; 32])).unwrap_err();
+
+        assert_eq!(error.to_string(), "You already added this torrent.");
+    }
+
+    #[test]
+    fn saves_progress_even_if_another_torrent_has_the_second_hash() {
+        let folder = TempDir::new().unwrap();
+        let mut store = open(&folder);
+        let id = store.insert(&torrent("v1", &[1; 20], &[])).unwrap();
+        store.insert(&torrent("v2", &[], &[2; 32])).unwrap();
+
+        store.save(&[progress(id, "both", &[5])]).unwrap();
+
+        assert_eq!(store.torrents().unwrap()[0].resume_data, [5]);
     }
 
     #[test]

@@ -26,7 +26,7 @@ public:
 
     void request_statuses();
     void request_changed_resume_data();
-    std::size_t pending_resume_data() const;
+    std::size_t pending_requests() const;
     void suspend();
     Updates take_updates();
 
@@ -36,8 +36,8 @@ private:
     // Both hold the same torrents. Alerts name a handle, and the app names an id.
     std::unordered_map<std::int64_t, lt::torrent_handle> torrents_;
     std::unordered_map<lt::torrent_handle, std::int64_t> ids_;
-    // Requests that libtorrent has not answered yet.
-    std::size_t pending_resume_data_ = 0;
+    // Saves and file deletions that libtorrent has not answered yet.
+    std::size_t pending_requests_ = 0;
     // Last, so that it closes before the maps go away.
     lt::session session_;
 };
